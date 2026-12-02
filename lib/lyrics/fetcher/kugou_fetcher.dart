@@ -7,8 +7,10 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../decryptor/krc_decryptor.dart';
+import '../lyric_info_filter.dart';
 import '../parser/krc_parser.dart';
 import '../parser/parsed_models.dart';
+import 'lyric_search_matcher.dart';
 
 class KugouFetcher {
   // 签名密钥（来自 LDDC-Android）
@@ -18,12 +20,36 @@ class KugouFetcher {
   final _krcParser = KrcParser();
 
   // 搜索歌曲并获取歌词
-  Future<ParsedLyrics?> search(String title, String artist) async {
+  Future<ParsedLyrics?> search(
+    String title,
+    String artist, {
+    List<String>? artists,
+    String? album,
+    int? durationMs,
+  }) async {
     try {
-      final songInfo = await _searchSong(title, artist);
-      if (songInfo == null) return null;
+      final target = LyricSearchTarget.create(
+        title: title,
+        artist: artist,
+        artists: artists,
+        album: album,
+        durationMs: durationMs,
+      );
 
-      return await _getLyrics(songInfo['hash'] as String);
+      final candidates = await _searchSongs(target, artist);
+      if (candidates.isEmpty) return null;
+
+      // 依次尝试前 3 个高分候选，避免首选曲目无歌词时直接放弃当前平台
+      for (final songInfo in candidates.take(3)) {
+        final hash = songInfo['hash'] as String? ?? '';
+        if (hash.isEmpty) continue;
+        final lyrics = await _getLyrics(hash);
+        if (lyrics != null && lyrics.lines.isNotEmpty) {
+          return lyrics;
+        }
+      }
+
+      return null;
     } catch (_) {
       return null;
     }
@@ -41,9 +67,36 @@ class KugouFetcher {
     return _md5Hash('$_signatureKey$paramStr$_signatureKey');
   }
 
-  // 搜索歌曲，返回第一个匹配结果的
-  Future<Map<String, dynamic>?> _searchSong(String title, String artist) async {
-    final keyword = '$artist $title'.trim();
+  // 搜索歌曲，按多维度匹配得分降序返回候选列表
+  Future<List<Map<String, dynamic>>> _searchSongs(
+    LyricSearchTarget target,
+    String rawArtist,
+  ) async {
+    final primaryKeyword = '$rawArtist ${target.title}'.trim();
+    var songs = await _querySearchApi(primaryKeyword);
+    var ranked = _rankKugouSongs(target, songs);
+
+    // 主查询无有效匹配且带歌手名时，退回仅按歌名搜索一次
+    if (ranked.isEmpty &&
+        rawArtist.trim().isNotEmpty &&
+        target.title.isNotEmpty) {
+      songs = await _querySearchApi(target.title);
+      ranked = _rankKugouSongs(target, songs);
+    }
+
+    return ranked.map((entry) {
+      final selected = entry.item;
+      return {
+        'hash': selected['hash'] as String? ?? '',
+        'title': selected['songname'] as String? ?? '',
+        'artist': selected['singername'] as String? ?? '',
+      };
+    }).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> _querySearchApi(String keyword) async {
+    if (keyword.isEmpty) return const [];
+
     final mid = _md5Hash(DateTime.now().millisecondsSinceEpoch.toString());
     final clientTime = (DateTime.now().millisecondsSinceEpoch ~/ 1000)
         .toString();
@@ -81,48 +134,68 @@ class KugouFetcher {
           .get(uri, headers: headers)
           .timeout(const Duration(seconds: 10));
 
-      if (response.statusCode != 200) return null;
+      if (response.statusCode != 200) return const [];
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;
-      if (data['status'] != 1) return null;
+      if (data['status'] != 1) return const [];
 
-      final songs =
+      final rawInfo =
           (data['data'] as Map<String, dynamic>?)?['info'] as List<dynamic>? ??
           [];
-      if (songs.isEmpty) return null;
 
-      // 艺术家匹配 > 非片段 > 非翻唱
-      int scoreSong(Map<String, dynamic> song) {
-        final songTitle = song['songname'] as String? ?? '';
-        final songArtist = song['singername'] as String? ?? '';
-        var score = 0;
-        if (artist.isNotEmpty &&
-            songArtist.toLowerCase().contains(artist.toLowerCase())) {
-          score += 1000;
-        }
-        if (songTitle.contains('片段')) score -= 500;
-        if (songTitle.contains('原唱') || songTitle.contains('翻唱')) {
-          score -= 300;
-        }
-        final lower = songTitle.toLowerCase();
-        if (lower.contains('sped up') || lower.contains('slowed')) {
-          score -= 200;
-        }
-        return score;
+      // 展开同歌曲分组（group）中的不同版本，按 hash 去重
+      final flattened = <Map<String, dynamic>>[];
+      final seenHashes = <String>{};
+
+      void addIfNew(Map<String, dynamic> item) {
+        final hash = item['hash'] as String? ?? '';
+        if (hash.isEmpty || !seenHashes.add(hash)) return;
+        flattened.add(item);
       }
 
-      final sortedSongs = songs.cast<Map<String, dynamic>>().toList()
-        ..sort((a, b) => scoreSong(b).compareTo(scoreSong(a)));
-      final selected = sortedSongs.first;
+      for (final entry in rawInfo.whereType<Map<String, dynamic>>()) {
+        addIfNew(entry);
+        final group = entry['group'];
+        if (group is List) {
+          for (final sub in group.whereType<Map<String, dynamic>>()) {
+            addIfNew(sub);
+          }
+        }
+      }
 
-      return {
-        'hash': selected['hash'] as String? ?? '',
-        'title': selected['songname'] as String? ?? '',
-        'artist': selected['singername'] as String? ?? '',
-      };
+      return flattened;
     } catch (_) {
-      return null;
+      return const [];
     }
+  }
+
+  List<({Map<String, dynamic> item, LyricMatchResult match})> _rankKugouSongs(
+    LyricSearchTarget target,
+    List<Map<String, dynamic>> songs,
+  ) {
+    if (songs.isEmpty) return const [];
+
+    return LyricSearchMatcher.rankCandidates(
+      target: target,
+      items: songs,
+      extract: (song) {
+        final songTitle = song['songname'] as String? ?? '';
+        final singerName = song['singername'] as String? ?? '';
+        final artistList = LyricTrackMetadata.splitArtists(
+          singerName,
+          const ['、', ',', '，', ';', '；'],
+        );
+        final albumName = song['album_name'] as String?;
+        final durationSec = (song['duration'] as num?)?.toInt() ?? 0;
+
+        return LyricSearchCandidate(
+          title: songTitle,
+          artists: artistList,
+          album: albumName,
+          durationMs: durationSec > 0 ? durationSec * 1000 : null,
+        );
+      },
+    );
   }
 
   // 获取歌词

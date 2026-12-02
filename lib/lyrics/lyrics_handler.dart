@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
@@ -18,6 +19,7 @@ import 'fetcher/netease_fetcher.dart';
 import 'fetcher/kugou_fetcher.dart';
 import 'fetcher/qqmusic_fetcher.dart';
 // import 'fetcher/amll_fetcher.dart';
+import 'lyric_info_filter.dart';
 import 'lyric_source.dart';
 import 'parser/krc_parser.dart';
 import 'parser/lyric_converter.dart';
@@ -40,6 +42,7 @@ class LyricsHandler {
   final QrcParser _qrcParser = QrcParser();
   final YrcParser _yrcParser = YrcParser();
 
+  List<LyricLine> _rawLyrics = [];
   List<LyricLine> _currentLyrics = [];
   int _currentLyricLineIndex = -1;
   final StreamController<int> _lyricLineIndexController =
@@ -48,6 +51,8 @@ class LyricsHandler {
   int? _lockedLyricIndex;
   Timer? _lockedLyricTimer;
   Duration _lastKnownPosition = Duration.zero;
+  late bool _lastHideLyricInfoLines;
+  late List<String> _lastArtistSeparators;
 
   LyricsHandler({
     required SettingsProvider settingsProvider,
@@ -57,14 +62,66 @@ class LyricsHandler {
   }) : _settingsProvider = settingsProvider,
        _notificationService = notificationService,
        _notifyListeners = notifyListeners,
-       _getCurrentSong = getCurrentSong;
+       _getCurrentSong = getCurrentSong {
+    _lastHideLyricInfoLines = _settingsProvider.hideLyricInfoLines;
+    _lastArtistSeparators = List<String>.from(
+      _settingsProvider.artistSeparators,
+    );
+    _settingsProvider.addListener(_onSettingsChanged);
+  }
 
   List<LyricLine> get currentLyrics => _currentLyrics;
   int get currentLyricLineIndex => _currentLyricLineIndex;
   Stream<int> get lyricLineIndexStream => _lyricLineIndexController.stream;
 
+  void _onSettingsChanged() {
+    final hideInfo = _settingsProvider.hideLyricInfoLines;
+    final separators = _settingsProvider.artistSeparators;
+    final hideChanged = hideInfo != _lastHideLyricInfoLines;
+    final sepChanged = !listEquals(separators, _lastArtistSeparators);
+    if (!hideChanged && !sepChanged) return;
+
+    _lastHideLyricInfoLines = hideInfo;
+    _lastArtistSeparators = List<String>.from(separators);
+
+    if (_rawLyrics.isEmpty) return;
+    if (!hideChanged && !hideInfo) return;
+
+    _releaseLockedLyricLine();
+    _currentLyrics = _processRawLyrics(_rawLyrics);
+    _currentLyricLineIndex = -1;
+    _notifyListeners();
+    updateLyricLine(_lastKnownPosition);
+  }
+
+  List<LyricLine> _processRawLyrics(List<LyricLine> rawLines) {
+    if (rawLines.isEmpty) return <LyricLine>[];
+    var lines = rawLines;
+    if (_settingsProvider.hideLyricInfoLines) {
+      final song = _getCurrentSong();
+      final trackInfo = song != null
+          ? LyricTrackMetadata.fromSong(
+              song,
+              artistSeparators: _settingsProvider.artistSeparators,
+            )
+          : null;
+      lines = LyricInfoFilter.filter(lines, trackInfo: trackInfo);
+    }
+    return _processInterludes(lines);
+  }
+
+  void _applyLoadedRawLyrics(List<LyricLine> rawLines) {
+    if (rawLines.isEmpty) return;
+    _rawLyrics = rawLines;
+    _currentLyrics = _processRawLyrics(rawLines);
+    if (_currentLyrics.isNotEmpty) {
+      _notifyListeners();
+    }
+  }
+
   void clearLyrics() {
     _releaseLockedLyricLine();
+    _rawLyrics = [];
     _currentLyrics = [];
     _currentLyricLineIndex = -1;
     _lyricLineIndexController.add(-1);
@@ -72,6 +129,7 @@ class LyricsHandler {
   }
 
   void dispose() {
+    _settingsProvider.removeListener(_onSettingsChanged);
     _releaseLockedLyricLine();
     _lyricLineIndexController.close();
   }
@@ -105,6 +163,7 @@ class LyricsHandler {
   // 加载指定歌曲的歌词
   Future<void> loadLyricsForSong(String songFilePath) async {
     _releaseLockedLyricLine();
+    _rawLyrics = [];
     _currentLyrics = []; // 清空之前的歌词
     _currentLyricLineIndex = -1; // 重置歌词行索引
     _lyricLineIndexController.add(-1);
@@ -193,8 +252,7 @@ class LyricsHandler {
       final bytes = await lyricFile.readAsBytes();
       final lyrics = _parseExternalLyric(bytes, source);
       if (lyrics != null && lyrics.isNotEmpty) {
-        _currentLyrics = lyrics;
-        _notifyListeners();
+        _applyLoadedRawLyrics(lyrics);
       }
     } catch (e) {
       // 读取或解析失败时静默跳过，交给下一个来源
@@ -244,10 +302,10 @@ class LyricsHandler {
     }
   }
 
-  // 解析结果转成界面使用的歌词行，并补上间奏
+  // 解析结果转成界面使用的原始歌词行（尚未过滤元信息与插入间奏）
   List<LyricLine> _toLyricLines(ParsedLyrics parsed) {
     if (parsed.lines.isEmpty) return <LyricLine>[];
-    return _processInterludes(LyricConverter.convert(parsed));
+    return LyricConverter.convert(parsed);
   }
 
   // 严格 UTF-8 解码，失败返回 null（调用方据此判断是否为二进制文件）
@@ -290,8 +348,7 @@ class LyricsHandler {
 
       if (metadata.lyrics != null && metadata.lyrics!.isNotEmpty) {
         final lines = metadata.lyrics!.split(RegExp(r'\r?\n'));
-        _currentLyrics = _parseLrcContent(lines);
-        _notifyListeners();
+        _applyLoadedRawLyrics(_parseLrcContent(lines));
         return;
       }
     } catch (e) {
@@ -319,6 +376,14 @@ class LyricsHandler {
 
     final title = song.title.trim();
     final artist = _cleanArtist(song.artist);
+    final artists = LyricTrackMetadata.splitArtists(
+      artist,
+      _settingsProvider.artistSeparators,
+    );
+    final album = (song.album.trim().isEmpty || song.album.trim() == '未知专辑')
+        ? null
+        : song.album.trim();
+    final durationMs = song.duration?.inMilliseconds;
 
     final primary = preferredSource ?? _settingsProvider.primaryLyricSource;
     final secondary = _settingsProvider.secondaryLyricSource;
@@ -345,17 +410,35 @@ class LyricsHandler {
 
       try {
         if (src == 'qq') {
-          final res = await _qqmusicFetcher.search(title, artist);
+          final res = await _qqmusicFetcher.search(
+            title,
+            artist,
+            artists: artists,
+            album: album,
+            durationMs: durationMs,
+          );
           result = res.lyrics;
           // foundSongId = res.songId;
           // platformForAmll = 'qqmusic';
         } else if (src == 'netease') {
-          final res = await _neteaseFetcher.search(title, artist);
+          final res = await _neteaseFetcher.search(
+            title,
+            artist,
+            artists: artists,
+            album: album,
+            durationMs: durationMs,
+          );
           result = res.lyrics;
           // foundSongId = res.songId;
           // platformForAmll = 'netease';
         } else if (src == 'kugou') {
-          result = await _kugouFetcher.search(title, artist);
+          result = await _kugouFetcher.search(
+            title,
+            artist,
+            artists: artists,
+            album: album,
+            durationMs: durationMs,
+          );
         }
 
         // TODO: 在使用 AMLL 补充原文逐字歌词之前需要完善匹配翻译逻辑,通常与平台的翻译时间戳差距较大
@@ -380,11 +463,16 @@ class LyricsHandler {
 
         if (result != null && result.lines.isNotEmpty) {
           if (_getCurrentSong()?.filePath == song.filePath) {
-            final converted = LyricConverter.convert(result);
-            final withInterludes = _processInterludes(converted);
-            _currentLyrics = withInterludes;
-            _notifyListeners();
-            return;
+            final rawLines = LyricConverter.convert(result);
+            if (rawLines.isNotEmpty) {
+              _rawLyrics = rawLines;
+              final processed = _processRawLyrics(rawLines);
+              if (processed.isNotEmpty) {
+                _currentLyrics = processed;
+                _notifyListeners();
+                return;
+              }
+            }
           }
         }
       } catch (e) {
@@ -511,7 +599,7 @@ class LyricsHandler {
             .toList()
           ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    return _processInterludes(parsedLyrics);
+    return parsedLyrics;
   }
 
   List<LyricLine>? _checkAndParseAwlrcFirst(List<String> lines) {
@@ -646,7 +734,7 @@ class LyricsHandler {
             .toList()
           ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    return _processInterludes(parsedLyrics);
+    return parsedLyrics;
   }
 
   // 处理间奏

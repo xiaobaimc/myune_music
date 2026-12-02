@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import '../decryptor/qrc_decryptor.dart';
 import '../parser/parsed_models.dart';
 import '../parser/qrc_parser.dart';
+import 'lyric_search_matcher.dart';
 
 class QQMusicFetcher {
   static const _baseUrl = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
@@ -38,20 +39,36 @@ class QQMusicFetcher {
   /// 搜索歌曲并获取歌词 同时返回歌曲 ID（用于 AMLL 查询）。
   Future<({ParsedLyrics? lyrics, int? songId})> search(
     String title,
-    String artist,
-  ) async {
+    String artist, {
+    List<String>? artists,
+    String? album,
+    int? durationMs,
+  }) async {
     try {
       await _ensureSession();
 
-      // 搜索歌曲
-      final songInfo = await _searchSong(title, artist);
-      if (songInfo == null) return (lyrics: null, songId: null);
+      final target = LyricSearchTarget.create(
+        title: title,
+        artist: artist,
+        artists: artists,
+        album: album,
+        durationMs: durationMs,
+      );
 
-      final songId = songInfo['id'] as int;
+      // 搜索歌曲候选
+      final candidates = await _searchSongs(target, artist);
+      if (candidates.isEmpty) return (lyrics: null, songId: null);
 
-      // 获取歌词
-      final lyrics = await _getLyrics(songInfo);
-      return (lyrics: lyrics, songId: songId);
+      // 依次尝试前 3 个高分候选，避免首选曲目无歌词时直接放弃当前平台
+      for (final songInfo in candidates.take(3)) {
+        final songId = songInfo['id'] as int;
+        final lyrics = await _getLyrics(songInfo);
+        if (lyrics != null && lyrics.lines.isNotEmpty) {
+          return (lyrics: lyrics, songId: songId);
+        }
+      }
+
+      return (lyrics: null, songId: null);
     } catch (_) {
       return (lyrics: null, songId: null);
     }
@@ -121,9 +138,48 @@ class QQMusicFetcher {
     return requestData['data'] as Map<String, dynamic>;
   }
 
-  // 搜索歌曲，返回最佳匹配的 {id, mid, title, artist, album, duration}
-  Future<Map<String, dynamic>?> _searchSong(String title, String artist) async {
-    final query = '$title $artist'.trim();
+  // 搜索歌曲，按多维度匹配得分降序返回候选列表
+  Future<List<Map<String, dynamic>>> _searchSongs(
+    LyricSearchTarget target,
+    String rawArtist,
+  ) async {
+    final primaryQuery = '${target.title} $rawArtist'.trim();
+    var songs = await _querySearchApi(primaryQuery);
+    var ranked = _rankQQSongs(target, songs);
+
+    // 主查询无有效匹配且带歌手名时，退回仅按歌名搜索一次
+    if (ranked.isEmpty && rawArtist.trim().isNotEmpty && target.title.isNotEmpty) {
+      songs = await _querySearchApi(target.title);
+      ranked = _rankQQSongs(target, songs);
+    }
+
+    return ranked.map((entry) {
+      final song = entry.item;
+      final singers = song['singer'] as List<dynamic>? ?? [];
+      final artistNames = singers
+          .whereType<Map<String, dynamic>>()
+          .map((s) => s['name'] as String? ?? '')
+          .where((n) => n.isNotEmpty)
+          .join(', ');
+      final albumMap = song['album'] as Map<String, dynamic>?;
+
+      return {
+        'id': (song['id'] as num?)?.toInt() ?? 0,
+        'mid': song['mid'] as String? ?? '',
+        'title':
+            (song['title'] as String?) ?? (song['name'] as String?) ?? '',
+        'artist': artistNames,
+        'album':
+            (albumMap?['name'] as String?) ??
+            (albumMap?['title'] as String?) ??
+            '',
+        'duration': (song['interval'] as num?)?.toInt() ?? 0,
+      };
+    }).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> _querySearchApi(String query) async {
+    if (query.isEmpty) return const [];
 
     final data = await _request(
       'DoSearchForQQMusicDesktop',
@@ -137,46 +193,46 @@ class QQMusicFetcher {
             as List<dynamic>? ??
         [];
 
-    if (songs.isEmpty) return null;
+    return songs.whereType<Map<String, dynamic>>().toList();
+  }
 
-    // 艺术家匹配 > 非片段 > 非翻唱 > 非 sped up/slowed
-    int scoreSong(Map<String, dynamic> song) {
-      final name = '${song['name'] ?? ''} ${song['title'] ?? ''}';
-      final singers = song['singer'] as List<dynamic>? ?? [];
-      final singer = singers
-          .map((s) => (s as Map<String, dynamic>)['name'] as String? ?? '')
-          .where((n) => n.isNotEmpty)
-          .join(' ');
-      var score = 0;
-      if (artist.isNotEmpty &&
-          singer.toLowerCase().contains(artist.toLowerCase())) {
-        score += 1000;
-      }
-      if (name.contains('片段')) score -= 500;
-      if (name.contains('原唱') || name.contains('翻唱')) score -= 300;
-      final lower = name.toLowerCase();
-      if (lower.contains('sped up') || lower.contains('slowed')) score -= 200;
-      return score;
-    }
+  List<({Map<String, dynamic> item, LyricMatchResult match})> _rankQQSongs(
+    LyricSearchTarget target,
+    List<Map<String, dynamic>> songs,
+  ) {
+    if (songs.isEmpty) return const [];
 
-    final sortedSongs = songs.cast<Map<String, dynamic>>().toList()
-      ..sort((a, b) => scoreSong(b).compareTo(scoreSong(a)));
-    final first = sortedSongs.first;
+    return LyricSearchMatcher.rankCandidates(
+      target: target,
+      items: songs,
+      extract: (song) {
+        final rawTitle =
+            (song['title'] as String?) ?? (song['name'] as String?) ?? '';
+        final subtitle = (song['subtitle'] as String?)?.trim() ?? '';
+        final fullTitle = subtitle.isNotEmpty && !rawTitle.contains(subtitle)
+            ? '$rawTitle ($subtitle)'
+            : rawTitle;
 
-    final singers = first['singer'] as List<dynamic>? ?? [];
-    final artistNames = singers
-        .map((s) => (s as Map<String, dynamic>)['name'] as String? ?? '')
-        .where((n) => n.isNotEmpty)
-        .join(', ');
+        final singers = song['singer'] as List<dynamic>? ?? [];
+        final artistNames = singers
+            .whereType<Map<String, dynamic>>()
+            .map((s) => s['name'] as String? ?? '')
+            .where((n) => n.isNotEmpty)
+            .toList();
 
-    return {
-      'id': first['id'] as int? ?? 0,
-      'mid': first['mid'] as String? ?? '',
-      'title': (first['title'] as String?) ?? (first['name'] as String?) ?? '',
-      'artist': artistNames,
-      'album': (first['album'] as Map<String, dynamic>?)?['name'] ?? '',
-      'duration': first['interval'] as int? ?? 0,
-    };
+        final albumMap = song['album'] as Map<String, dynamic>?;
+        final albumName =
+            (albumMap?['name'] as String?) ?? (albumMap?['title'] as String?);
+        final intervalSec = (song['interval'] as num?)?.toInt() ?? 0;
+
+        return LyricSearchCandidate(
+          title: fullTitle,
+          artists: artistNames,
+          album: albumName,
+          durationMs: intervalSec > 0 ? intervalSec * 1000 : null,
+        );
+      },
+    );
   }
 
   // 获取歌词（加密 QRC 解密 解析，含翻译与罗马音）

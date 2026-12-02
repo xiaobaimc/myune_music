@@ -147,6 +147,21 @@ class _PersonalizationTabState extends State<PersonalizationTab> {
           },
         ),
 
+        // 过滤歌词元信息行
+        SwitchListTile(
+          title: const Row(
+            children: [
+              Text('过滤歌词元信息'),
+              SizedBox(width: 4),
+              InfoIcon('自动剔除歌词首尾的词曲制作信息、版权声明及纯音乐提示'),
+            ],
+          ),
+          value: settings.hideLyricInfoLines,
+          onChanged: (value) {
+            context.read<SettingsProvider>().setHideLyricInfoLines(value);
+          },
+        ),
+
         // 始终显示专辑名称
         SwitchListTile(
           title: const Text('始终显示专辑名称'),

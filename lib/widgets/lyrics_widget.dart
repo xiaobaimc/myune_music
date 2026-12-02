@@ -121,6 +121,8 @@ class _LyricsWidgetState extends State<LyricsWidget>
     );
     _exitFade.addStatusListener(_onExitFadeStatus);
 
+    _previousIndex = widget.currentIndex;
+
     final settings = context.read<SettingsProvider>();
     if (settings.enableLyricElasticScroll) {
       _resetElasticState();
@@ -130,7 +132,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToCurrentLine(instant: true);
 
-      if (settings.enableLyricElasticScroll) {
+      if (settings.enableLyricElasticScroll && _elasticHeightsMeasured) {
         _jumpElasticToCurrent();
       }
     });
@@ -242,8 +244,29 @@ class _LyricsWidgetState extends State<LyricsWidget>
   void didUpdateWidget(covariant LyricsWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
 
+    // 当歌词列表发生变化时（如切换歌曲），优先重置状态并跳到当前位置
+    if (widget.lyrics != oldWidget.lyrics) {
+      _resetElasticState();
+      _previousIndex = widget.currentIndex;
+      // 换歌不做上一行的退场
+      _exitFade.value = 0.0;
+      // 使用微延迟确保在新歌词加载后执行滚动
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.currentIndex <= 0 && _itemScrollController.isAttached) {
+          _itemScrollController.jumpTo(index: 0, alignment: 0.0);
+        } else {
+          _scrollToCurrentLine(instant: true);
+        }
+        if (_elasticHeightsMeasured) {
+          _jumpElasticToCurrent();
+        }
+      });
+      // 直接点亮，不播放淡入
+      _scheduleHighlightFadeToLit();
+    }
     // 当前行变化，滚动到对应行
-    if (widget.currentIndex != oldWidget.currentIndex) {
+    else if (widget.currentIndex != oldWidget.currentIndex) {
       final int previousIndex = oldWidget.currentIndex;
       // AnimatedSize 收起间奏行的高度 h 时，它后面的内容整体上移 h，
       // 于是下一行正好接过间奏行原来的位置：滚动目标 = 间奏行当前所在位置
@@ -266,8 +289,11 @@ class _LyricsWidgetState extends State<LyricsWidget>
       );
 
       final int animateTarget = widget.currentIndex;
-      if (!_isUserScrolling && _hasValidElasticIndex) {
-        _elasticPendingIndices.add(widget.currentIndex);
+      if (!_isUserScrolling && _hasElasticItems) {
+        final int pendingTarget = _elasticTargetIndex;
+        if (pendingTarget >= 0) {
+          _elasticPendingIndices.add(pendingTarget);
+        }
         if (previousIndex >= 0 && previousIndex < widget.lyrics.length) {
           _elasticPendingIndices.add(previousIndex);
         }
@@ -280,21 +306,6 @@ class _LyricsWidgetState extends State<LyricsWidget>
       // 上一行开始退场（熄灭 + 上浮位移落回），新的一行从暗到亮淡入
       _startExitFade(previousIndex);
       _scheduleHighlightFadeIn();
-    }
-    // 当歌词列表发生变化时（如切换歌曲），滚动到顶部
-    else if (widget.lyrics != oldWidget.lyrics) {
-      _resetElasticState();
-      // 换歌不做上一行的退场
-      _exitFade.value = 0.0;
-      // 使用微延迟确保在新歌词加载后执行滚动
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (widget.currentIndex == 0 && _itemScrollController.isAttached) {
-          _itemScrollController.jumpTo(index: 0, alignment: 0.0);
-        }
-        _jumpElasticToCurrent();
-      });
-      // 直接点亮，不播放淡入
-      _scheduleHighlightFadeToLit();
     }
   }
 
@@ -980,12 +991,22 @@ class _LyricsWidgetState extends State<LyricsWidget>
     // 手动滚动（shouldBlur == false）时立刻取消模糊，不附加延迟
     final bool syncBlurWave =
         shouldBlur && _shouldTriggerElasticWave(_previousIndex);
+    final int elasticAnchorFallback = _elasticTargetIndex;
+    final double? blurVirtualLineHeight = syncBlurWave
+        ? _virtualElasticLineHeight()
+        : null;
     final int blurAnchorIndex = syncBlurWave
-        ? _estimateElasticAnchorIndex(viewportHeight)
-        : widget.currentIndex;
+        ? _estimateElasticAnchorIndex(
+            viewportHeight,
+            virtualLineHeight: blurVirtualLineHeight,
+          )
+        : elasticAnchorFallback;
     final int blurVisibleTopIndex = syncBlurWave
-        ? _findElasticVisibleTopIndex()
-        : widget.currentIndex;
+        ? _findElasticVisibleTopIndex(
+            viewportHeight: viewportHeight,
+            virtualLineHeight: blurVirtualLineHeight,
+          )
+        : elasticAnchorFallback;
     final Duration elasticBlurDuration = shouldBlur
         ? kElasticLyricBlurTransitionDuration
         : kLyricBlurTransitionDuration;
@@ -1004,127 +1025,134 @@ class _LyricsWidgetState extends State<LyricsWidget>
         child: SizedBox(
           width: double.infinity,
           height: viewportHeight,
-          child: OverflowBox(
-            alignment: Alignment.topCenter,
-            minHeight: contentHeight,
-            maxHeight: contentHeight,
-            child: SizedBox(
-              height: contentHeight,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: List.generate(widget.lyrics.length, (index) {
-                  final AnimationController controller =
-                      _elasticControllers[index];
-                  final int distance = _visualDistance(index, visualRanks);
-                  final bool isCurrent = index == widget.currentIndex;
-                  // 正在退场的上一行不能进行缓存
-                  final bool isExitingRow =
-                      !isCurrent &&
-                      index == widget.currentIndex - 1 &&
-                      _exitFade.value > 0.0;
-                  final int rowHash = Object.hash(
-                    index,
-                    _calculateSigma(
-                      distance,
-                      shouldBlur,
-                      isCurrent,
-                      blurStrength,
-                    ),
-                    configHash,
-                  );
-                  final _ElasticRowCacheEntry? cached =
-                      (isCurrent || isExitingRow)
-                      ? null
-                      : _elasticRowCache[index];
-                  Widget row;
-                  if (cached != null && cached.hash == rowHash) {
-                    row = cached.widget;
-                  } else {
-                    // 非当前行同步波浪延迟；当前行随高亮淡入立即去模糊
-                    final Duration blurDelay = (syncBlurWave && !isCurrent)
-                        ? Duration(
-                            milliseconds:
-                                (_elasticDelayFromAnchor(
-                                          index,
-                                          blurAnchorIndex,
-                                          visibleTopIndex: blurVisibleTopIndex,
-                                        ) *
-                                        1000)
-                                    .toInt(),
-                          )
-                        : Duration.zero;
-                    row = _buildLyricItem(
-                      lyricIndex: index,
-                      distance: distance,
-                      maxWidth: maxWidth,
-                      fontSize: fontSize,
-                      fontWeight: fontWeight,
-                      lyricVerticalSpacing: lyricVerticalSpacing,
-                      lyricAlignment: lyricAlignment,
-                      shouldBlur: shouldBlur,
-                      colorScheme: colorScheme,
-                      blurStrength: blurStrength,
-                      enableFloating: enableFloating,
-                      blurDuration: elasticBlurDuration,
-                      blurCurve: elasticBlurCurve,
-                      blurDelay: blurDelay,
-                    );
-                    if (isCurrent || isExitingRow) {
-                      _elasticRowCache.remove(index);
-                    } else {
-                      _elasticRowCache[index] = _ElasticRowCacheEntry(
-                        rowHash,
-                        row,
-                      );
-                    }
-                  }
-                  return Positioned(
-                    top: 0, // 固定top，交给Transform.translate处理
-                    left: 0,
-                    right: 0,
-                    child: AnimatedBuilder(
-                      animation: controller,
-                      child: RepaintBoundary(
-                        child: KeyedSubtree(
-                          key: _elasticItemKeys[index],
-                          child: row,
-                        ),
+          // 首次测量完成前仅布局不绘制，避免未测量估算位置导致的首帧错乱闪烁
+          child: Opacity(
+            opacity: _elasticHeightsMeasured ? 1.0 : 0.0,
+            child: OverflowBox(
+              alignment: Alignment.topCenter,
+              minHeight: contentHeight,
+              maxHeight: contentHeight,
+              child: SizedBox(
+                height: contentHeight,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: List.generate(widget.lyrics.length, (index) {
+                    final AnimationController controller =
+                        _elasticControllers[index];
+                    final int distance = _visualDistance(index, visualRanks);
+                    final bool isCurrent = index == widget.currentIndex;
+                    // 正在退场的上一行不能进行缓存
+                    final bool isExitingRow =
+                        !isCurrent &&
+                        index == widget.currentIndex - 1 &&
+                        _exitFade.value > 0.0;
+                    final int rowHash = Object.hash(
+                      index,
+                      _calculateSigma(
+                        distance,
+                        shouldBlur,
+                        isCurrent,
+                        blurStrength,
                       ),
-                      builder: (BuildContext context, Widget? child) {
-                        // 仅在启用上浮动画时才在静止期切回默认过滤，避免上浮动画相关异常
-                        final bool snapping =
-                            enableFloating && (isCurrent || isExitingRow);
-                        final bool atRest =
-                            snapping &&
-                            !controller.isAnimating &&
-                            !_elasticPendingIndices.contains(index) &&
-                            !_isElasticPointerDragging &&
-                            !_isUserScrolling;
-                        final double paintOffset = atRest
-                            ? controller.value.roundToDouble()
-                            : controller.value;
-                        // 视口外的行不参与绘制
-                        final double rowHeight =
-                            index < _elasticItemHeights.length
-                            ? _elasticItemHeights[index]
-                            : _estimatedElasticItemHeight;
-                        final bool offscreen =
-                            paintOffset + rowHeight < -cullMargin ||
-                            paintOffset > viewportHeight + cullMargin;
-                        return Transform.translate(
-                          filterQuality: atRest
-                              ? null
-                              : FilterQuality.low, // 滚动时双线性过滤，解决文字抖动
-                          offset: Offset(0, paintOffset),
-                          child: Opacity(
-                            opacity: offscreen ? 0.0 : 1.0,
-                            child: child,
-                          ),
+                      configHash,
+                    );
+                    final _ElasticRowCacheEntry? cached =
+                        (isCurrent || isExitingRow)
+                        ? null
+                        : _elasticRowCache[index];
+                    Widget row;
+                    if (cached != null && cached.hash == rowHash) {
+                      row = cached.widget;
+                    } else {
+                      // 非当前行同步波浪延迟；当前行随高亮淡入立即去模糊
+                      final Duration blurDelay = (syncBlurWave && !isCurrent)
+                          ? Duration(
+                              milliseconds:
+                                  (_elasticDelayFromAnchor(
+                                            index,
+                                            blurAnchorIndex,
+                                            visibleTopIndex:
+                                                blurVisibleTopIndex,
+                                            virtualLineHeight:
+                                                blurVirtualLineHeight,
+                                          ) *
+                                          1000)
+                                      .toInt(),
+                            )
+                          : Duration.zero;
+                      row = _buildLyricItem(
+                        lyricIndex: index,
+                        distance: distance,
+                        maxWidth: maxWidth,
+                        fontSize: fontSize,
+                        fontWeight: fontWeight,
+                        lyricVerticalSpacing: lyricVerticalSpacing,
+                        lyricAlignment: lyricAlignment,
+                        shouldBlur: shouldBlur,
+                        colorScheme: colorScheme,
+                        blurStrength: blurStrength,
+                        enableFloating: enableFloating,
+                        blurDuration: elasticBlurDuration,
+                        blurCurve: elasticBlurCurve,
+                        blurDelay: blurDelay,
+                      );
+                      if (isCurrent || isExitingRow) {
+                        _elasticRowCache.remove(index);
+                      } else {
+                        _elasticRowCache[index] = _ElasticRowCacheEntry(
+                          rowHash,
+                          row,
                         );
-                      },
-                    ),
-                  );
-                }),
+                      }
+                    }
+                    return Positioned(
+                      top: 0, // 固定top，交给Transform.translate处理
+                      left: 0,
+                      right: 0,
+                      child: AnimatedBuilder(
+                        animation: controller,
+                        child: RepaintBoundary(
+                          child: KeyedSubtree(
+                            key: _elasticItemKeys[index],
+                            child: row,
+                          ),
+                        ),
+                        builder: (BuildContext context, Widget? child) {
+                          // 仅在启用上浮动画时才在静止期切回默认过滤，避免上浮动画相关异常
+                          final bool snapping =
+                              enableFloating && (isCurrent || isExitingRow);
+                          final bool atRest =
+                              snapping &&
+                              !controller.isAnimating &&
+                              !_elasticPendingIndices.contains(index) &&
+                              !_isElasticPointerDragging &&
+                              !_isUserScrolling;
+                          final double paintOffset = atRest
+                              ? controller.value.roundToDouble()
+                              : controller.value;
+                          // 视口外的行不参与绘制
+                          final double rowHeight =
+                              index < _elasticItemHeights.length
+                              ? _elasticItemHeights[index]
+                              : _estimatedElasticItemHeight;
+                          final bool offscreen =
+                              paintOffset + rowHeight < -cullMargin ||
+                              paintOffset > viewportHeight + cullMargin;
+                          return Transform.translate(
+                            filterQuality: atRest
+                                ? null
+                                : FilterQuality.low, // 滚动时双线性过滤，解决文字抖动
+                            offset: Offset(0, paintOffset),
+                            child: Opacity(
+                              opacity: offscreen ? 0.0 : 1.0,
+                              child: child,
+                            ),
+                          );
+                        },
+                      ),
+                    );
+                  }),
+                ),
               ),
             ),
           ),
@@ -1219,7 +1247,6 @@ class _LyricsWidgetState extends State<LyricsWidget>
               // 字号/行距/宽度变了，行高和顶部补位都要按新布局重算
               // 弹性动画不再逐帧 build，只改标记不会自己触发测量，所以这里显式重建一次
               // 量完直接跳到当前行，而不是从旧布局动画过去
-              _elasticHeightsMeasured = false;
               _elasticPendingJump = true;
               setState(() {
                 _elasticNeedsMeasure = true;
@@ -1438,20 +1465,24 @@ class _LyricsWidgetState extends State<LyricsWidget>
         } else {
           _animateElasticToCurrent(viewportHeight: viewportHeight);
         }
+      } else if (shouldJump) {
+        _jumpElasticToCurrent(viewportHeight: viewportHeight);
       }
     });
   }
 
-  // 立即跳转到当前播放的歌词位置
+  // 立即跳转到当前播放的歌词位置（无高亮行时锚定到第 0 行，避免控制器停留在未测量的初始估算值导致文字重叠）
   void _jumpElasticToCurrent({double? viewportHeight}) {
-    if (!_hasValidElasticIndex) return;
+    if (!_hasElasticItems) return;
+
+    final int targetIndex = _elasticTargetIndex;
+    if (targetIndex < 0) return;
 
     _elasticAnimationGeneration++;
     _elasticPendingIndices.clear();
     final double center =
         (viewportHeight ?? _currentViewportHeight) * 0.38; // 高亮在0.38的位置
-    final double offsetToCenter =
-        center - _elasticBaseYPositions[widget.currentIndex];
+    final double offsetToCenter = center - _elasticBaseYPositions[targetIndex];
     for (int i = 0; i < _elasticControllers.length; i++) {
       final double targetY = (_elasticBaseYPositions[i] + offsetToCenter)
           .roundToDouble();
@@ -1461,12 +1492,14 @@ class _LyricsWidgetState extends State<LyricsWidget>
   }
 
   void _animateElasticToCurrent({double? viewportHeight, int? previousIndex}) {
-    if (!_hasValidElasticIndex || _isUserScrolling) return;
+    if (!_hasElasticItems || _isUserScrolling) return;
+
+    final int targetIndex = _elasticTargetIndex;
+    if (targetIndex < 0) return;
 
     final double vh = viewportHeight ?? _currentViewportHeight;
     final double center = vh * 0.38;
-    final double offsetToCenter =
-        center - _elasticBaseYPositions[widget.currentIndex];
+    final double offsetToCenter = center - _elasticBaseYPositions[targetIndex];
 
     // 小于500毫秒或大于7行，不同步延迟
     final bool shouldTriggerWave = _shouldTriggerElasticWave(
@@ -1475,15 +1508,22 @@ class _LyricsWidgetState extends State<LyricsWidget>
 
     final springDesc = SpringDescription.withDampingRatio(
       mass: 1.0,
-      stiffness: 220.0,
+      stiffness: 200.0,
       ratio: 0.91,
     );
     const tolerance = Tolerance(distance: 0.1, velocity: 0.5);
 
     final int generation = ++_elasticAnimationGeneration;
     _elasticPendingIndices.clear();
-    final int anchorIndex = _estimateElasticAnchorIndex(vh);
-    final int visibleTopIndex = _findElasticVisibleTopIndex();
+    final double virtualLineHeight = _virtualElasticLineHeight();
+    final int anchorIndex = _estimateElasticAnchorIndex(
+      vh,
+      virtualLineHeight: virtualLineHeight,
+    );
+    final int visibleTopIndex = _findElasticVisibleTopIndex(
+      viewportHeight: vh,
+      virtualLineHeight: virtualLineHeight,
+    );
 
     bool startSpringAnimation(AnimationController controller, double targetY) {
       if ((controller.value - targetY).abs() < 0.1) {
@@ -1523,6 +1563,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
               i,
               anchorIndex,
               visibleTopIndex: visibleTopIndex,
+              virtualLineHeight: virtualLineHeight,
             )
           : 0.0;
 
@@ -1559,29 +1600,80 @@ class _LyricsWidgetState extends State<LyricsWidget>
   }
 
   bool _shouldTriggerElasticWave(int fromIndex) {
-    final int lineDiff = (widget.currentIndex - fromIndex).abs();
+    final int targetIndex = _elasticTargetIndex;
+    if (targetIndex < 0) return false;
+    final int effectiveFrom = fromIndex < 0 ? 0 : fromIndex;
+    final int lineDiff = (targetIndex - effectiveFrom).abs();
     int timeDiffMs = 1000;
-    if (fromIndex >= 0 &&
-        fromIndex < widget.lyrics.length &&
-        widget.currentIndex >= 0 &&
-        widget.currentIndex < widget.lyrics.length) {
+    if (effectiveFrom >= 0 &&
+        effectiveFrom < widget.lyrics.length &&
+        targetIndex < widget.lyrics.length) {
       timeDiffMs =
-          (widget.lyrics[widget.currentIndex].timestamp -
-                  widget.lyrics[fromIndex].timestamp)
+          (widget.lyrics[targetIndex].timestamp -
+                  widget.lyrics[effectiveFrom].timestamp)
               .abs()
               .inMilliseconds;
     }
     return timeDiffMs >= 500 && lineDiff <= 7;
   }
 
-  int _findElasticVisibleTopIndex() {
+  bool _hasNonCollapsedLineBefore(int index) {
+    for (int i = 0; i < index && i < widget.lyrics.length; i++) {
+      if (!_isCollapsedInterlude(i)) return true;
+    }
+    return false;
+  }
+
+  // 估算顶部空白区中"虚拟歌词行"的平均行高，使前几行波浪节奏与后续行一致
+  double _virtualElasticLineHeight() {
+    double total = 0.0;
+    int count = 0;
+    for (int i = 0; i < _elasticItemHeights.length; i++) {
+      if (_isCollapsedInterlude(i)) continue;
+      final double height = _elasticItemHeights[i];
+      if (height > 0) {
+        total += height;
+        count++;
+      }
+    }
+    if (count == 0) return _estimatedElasticItemHeight;
+    return total / count;
+  }
+
+  int _findElasticVisibleTopIndex({
+    double? viewportHeight,
+    double? virtualLineHeight,
+  }) {
+    if (_elasticControllers.isEmpty) return _elasticTargetIndex;
+
+    const double visibleTopThreshold = -20.0;
     for (int i = 0; i < _elasticControllers.length; i++) {
+      if (_isCollapsedInterlude(i)) continue;
+      final double y = _elasticControllers[i].value;
       // 当 value >= -20 时，说明它刚刚好处于屏幕顶端边缘或刚进入屏幕
-      if (_elasticControllers[i].value >= -20) {
+      if (y >= visibleTopThreshold) {
+        // 前几行上方还没有歌词填满视口顶部时，按平均行高向上补齐虚拟行，
+        // 避免波浪从第 0 行直接 0 延迟起步导致前几行动画与后续不一致
+        if (!_hasNonCollapsedLineBefore(i) && y > visibleTopThreshold) {
+          final double lineHeight =
+              virtualLineHeight ?? _virtualElasticLineHeight();
+          if (lineHeight > 0) {
+            final double maxMissing =
+                viewportHeight ?? _currentViewportHeight;
+            final double missingHeight = (y - visibleTopThreshold).clamp(
+              0.0,
+              maxMissing,
+            );
+            final int virtualLines = (missingHeight / lineHeight).floor();
+            if (virtualLines > 0) {
+              return -virtualLines;
+            }
+          }
+        }
         return i;
       }
     }
-    return widget.currentIndex;
+    return _elasticTargetIndex;
   }
 
   // 计算从锚点到指定索引的延迟时间
@@ -1589,8 +1681,11 @@ class _LyricsWidgetState extends State<LyricsWidget>
     int index,
     int anchorIndex, {
     int? visibleTopIndex,
+    double? virtualLineHeight,
   }) {
-    final int topIndex = visibleTopIndex ?? _findElasticVisibleTopIndex();
+    final int topIndex =
+        visibleTopIndex ??
+        _findElasticVisibleTopIndex(virtualLineHeight: virtualLineHeight);
 
     if (index <= topIndex) return 0.0;
     if (index <= anchorIndex) return 0.0;
@@ -1599,13 +1694,15 @@ class _LyricsWidgetState extends State<LyricsWidget>
     double step = 0.05;
 
     final double baseHeight = _estimatedElasticItemHeight;
+    final double fallbackVirtualHeight =
+        virtualLineHeight ?? _virtualElasticLineHeight();
     final int startLoopIndex = math.max(topIndex, anchorIndex);
 
     for (int i = startLoopIndex; i < index; i++) {
-      if (_isCollapsedInterlude(i)) continue;
-      final double itemHeight = (i < _elasticItemHeights.length)
+      if (i >= 0 && _isCollapsedInterlude(i)) continue;
+      final double itemHeight = (i >= 0 && i < _elasticItemHeights.length)
           ? _elasticItemHeights[i]
-          : baseHeight;
+          : fallbackVirtualHeight;
       // 比值下限钳制为 1.0：短行保持原始步长不缩小（与修改前行为一致）
       // 比标准行更高的行（如含翻译）才等比放大步长，保持视觉波浪一致
       final double heightRatio = math.max(1.0, itemHeight / baseHeight);
@@ -1617,23 +1714,30 @@ class _LyricsWidgetState extends State<LyricsWidget>
   }
 
   // 估算动画的锚点索引（可见位置往上一点）
-  int _estimateElasticAnchorIndex(double viewportHeight) {
-    if (!_hasValidElasticIndex) return widget.currentIndex;
+  int _estimateElasticAnchorIndex(
+    double viewportHeight, {
+    double? virtualLineHeight,
+  }) {
+    if (!_hasElasticItems) return _elasticTargetIndex;
 
-    final double currentTop = _elasticBaseYPositions[widget.currentIndex];
+    final int targetIndex = _elasticTargetIndex;
+    if (targetIndex < 0) return -1;
+
+    final double currentTop = _elasticBaseYPositions[targetIndex];
     final double anchorY =
         currentTop - viewportHeight * 0.88; // 动画触发在不可见的位置，只需要使用它的涟漪就好
 
     // 前几行上面没有东西作为锚点
     if (anchorY < _elasticBaseYPositions[0]) {
-      final double estimatedHeight = _estimatedElasticItemHeight;
+      final double lineHeight =
+          virtualLineHeight ?? _virtualElasticLineHeight();
       final double missingHeight = _elasticBaseYPositions[0] - anchorY;
-      final int virtualOffset = (missingHeight / estimatedHeight).ceil();
+      final int virtualOffset = (missingHeight / lineHeight).ceil();
       return -virtualOffset;
     }
 
-    int anchorIndex = widget.currentIndex;
-    for (int i = widget.currentIndex; i >= 0; i--) {
+    int anchorIndex = targetIndex;
+    for (int i = targetIndex; i >= 0; i--) {
       if (_elasticBaseYPositions[i] <= anchorY) {
         anchorIndex = i;
         break;
@@ -1642,10 +1746,19 @@ class _LyricsWidgetState extends State<LyricsWidget>
     return anchorIndex;
   }
 
-  bool get _hasValidElasticIndex =>
-      widget.currentIndex >= 0 &&
-      widget.currentIndex < widget.lyrics.length &&
+  bool get _hasElasticItems =>
+      widget.lyrics.isNotEmpty &&
       _elasticControllers.length == widget.lyrics.length;
+
+  // 弹性滚动定位用的目标行：无高亮行（如首句前奏阶段 currentIndex == -1）时锚定到第 0 行
+  int get _elasticTargetIndex {
+    if (widget.lyrics.isEmpty) return -1;
+    if (widget.currentIndex < 0) return 0;
+    if (widget.currentIndex >= widget.lyrics.length) {
+      return widget.lyrics.length - 1;
+    }
+    return widget.currentIndex;
+  }
 
   double get _currentViewportHeight {
     final renderObject = context.findRenderObject();
@@ -1685,7 +1798,8 @@ class _LyricsWidgetState extends State<LyricsWidget>
     _elasticHeightsMeasured = false;
     _elasticNeedsMeasure = true;
     _elasticPendingJump = true;
-    _rebuildElasticBasePositions();
+    _applyElasticInterludeHeights();
+    _rebuildElasticBasePositions(topPadding: _elasticTopPadding);
     _syncElasticControllersToBase();
   }
 

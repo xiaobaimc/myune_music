@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import '../decryptor/eapi_decryptor.dart';
 import '../parser/parsed_models.dart';
 import '../parser/yrc_parser.dart';
+import 'lyric_search_matcher.dart';
 
 class NeteaseFetcher {
   static const _baseUrl = 'https://music.163.com';
@@ -32,24 +33,72 @@ class NeteaseFetcher {
   // 搜索歌曲并获取歌词 同时附带歌曲 ID（用于 AMLL 查询）
   Future<({ParsedLyrics? lyrics, int? songId})> search(
     String title,
-    String artist,
-  ) async {
-    // 搜索歌曲
-    final songInfo = await _searchSong(title, artist);
-    if (songInfo == null) return (lyrics: null, songId: null);
+    String artist, {
+    List<String>? artists,
+    String? album,
+    int? durationMs,
+  }) async {
+    final target = LyricSearchTarget.create(
+      title: title,
+      artist: artist,
+      artists: artists,
+      album: album,
+      durationMs: durationMs,
+    );
 
-    // 获取歌词
-    final lyrics = await _getLyrics(songInfo['id'] as int);
-    return (lyrics: lyrics, songId: songInfo['id'] as int);
+    final candidates = await _searchSongs(target, artist);
+    if (candidates.isEmpty) return (lyrics: null, songId: null);
+
+    // 依次尝试前 3 个高分候选，避免首选曲目无歌词时直接放弃当前平台
+    for (final songInfo in candidates.take(3)) {
+      final songId = songInfo['id'] as int;
+      final lyrics = await _getLyrics(songId);
+      if (lyrics != null && lyrics.lines.isNotEmpty) {
+        return (lyrics: lyrics, songId: songId);
+      }
+    }
+
+    return (lyrics: null, songId: null);
   }
 
-  // 搜索歌曲，返回第一个匹配结果的
-  Future<Map<String, dynamic>?> _searchSong(String title, String artist) async {
+  // 搜索歌曲，按多维度匹配得分降序返回候选列表
+  Future<List<Map<String, dynamic>>> _searchSongs(
+    LyricSearchTarget target,
+    String rawArtist,
+  ) async {
+    final primaryQuery = '${target.title} $rawArtist'.trim();
+    var rawSongs = await _querySearchApi(primaryQuery);
+
+    var ranked = _rankNeteaseSongs(target, rawSongs);
+
+    // 主查询无有效匹配且带歌手名时，退回仅按歌名搜索一次（适配异名歌手/翻唱等场景）
+    if (ranked.isEmpty && rawArtist.trim().isNotEmpty && target.title.isNotEmpty) {
+      rawSongs = await _querySearchApi(target.title);
+      ranked = _rankNeteaseSongs(target, rawSongs);
+    }
+
+    return ranked.map((entry) {
+      final song = entry.item;
+      final artists = song['ar'] as List<dynamic>? ?? [];
+      final artistNames = artists
+          .map((a) => (a as Map<String, dynamic>)['name'] as String? ?? '')
+          .where((n) => n.isNotEmpty)
+          .join(', ');
+
+      return {
+        'id': song['id'] as int,
+        'title': song['name'] ?? '',
+        'artist': artistNames,
+        'duration_ms': (song['dt'] as num?)?.toInt() ?? 0,
+      };
+    }).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> _querySearchApi(String query) async {
+    if (query.isEmpty) return const [];
     const path = '/api/cloudsearch/pc';
-    final query = '$title $artist'.trim();
 
     final params = {'s': query, 'type': 1, 'offset': 0, 'limit': 10};
-
     final encrypted = EapiDecryptor.encryptParams(path, params);
 
     try {
@@ -61,57 +110,50 @@ class NeteaseFetcher {
           )
           .timeout(const Duration(seconds: 10));
 
-      if (response.statusCode != 200) return null;
+      if (response.statusCode != 200) return const [];
 
       final data =
           jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-      if (data['code'] != 200) return null;
+      if (data['code'] != 200) return const [];
 
       final result = data['result'] as Map<String, dynamic>? ?? {};
       final songs = result['songs'] as List<dynamic>? ?? [];
-      if (songs.isEmpty) return null;
+      return songs.whereType<Map<String, dynamic>>().toList();
+    } catch (_) {
+      return const [];
+    }
+  }
 
-      // 优先原版，匹配歌手名，过滤片段/翻唱
-      int scoreSong(Map<String, dynamic> song) {
+  List<({Map<String, dynamic> item, LyricMatchResult match})>
+  _rankNeteaseSongs(
+    LyricSearchTarget target,
+    List<Map<String, dynamic>> songs,
+  ) {
+    if (songs.isEmpty) return const [];
+
+    return LyricSearchMatcher.rankCandidates(
+      target: target,
+      items: songs,
+      extract: (song) {
         final name = song['name'] as String? ?? '';
         final artistsList = song['ar'] as List<dynamic>? ?? [];
-        final singer = artistsList
-            .map((a) => (a as Map<String, dynamic>)['name'] ?? '')
-            .join(' ');
-        var score = 0;
-        if (artist.isNotEmpty &&
-            singer.toLowerCase().contains(artist.toLowerCase())) {
-          score += 1000;
-        }
-        if (name.contains('片段')) score -= 500;
-        if (name.contains('原唱') || name.contains('翻唱')) score -= 300;
-        final lower = name.toLowerCase();
-        if (lower.contains('sped up') ||
-            lower.contains('slowed') ||
-            lower.contains('remix')) {
-          score -= 200;
-        }
-        return score;
-      }
+        final artistNames = artistsList
+            .whereType<Map<String, dynamic>>()
+            .map((a) => a['name'] as String? ?? '')
+            .where((n) => n.isNotEmpty)
+            .toList();
+        final albumMap = song['al'] as Map<String, dynamic>?;
+        final albumName = albumMap?['name'] as String?;
+        final durationMs = (song['dt'] as num?)?.toInt();
 
-      final sortedSongs = songs.cast<Map<String, dynamic>>().toList()
-        ..sort((a, b) => scoreSong(b).compareTo(scoreSong(a)));
-      final first = sortedSongs.first;
-
-      final artists = first['ar'] as List<dynamic>? ?? [];
-      final artistNames = artists
-          .map((a) => (a as Map<String, dynamic>)['name'] ?? '')
-          .join(', ');
-
-      return {
-        'id': first['id'] as int,
-        'title': first['name'] ?? '',
-        'artist': artistNames,
-        'duration_ms': (first['dt'] as int?) ?? 0,
-      };
-    } catch (_) {
-      return null;
-    }
+        return LyricSearchCandidate(
+          title: name,
+          artists: artistNames,
+          album: albumName,
+          durationMs: durationMs,
+        );
+      },
+    );
   }
 
   // 获取歌词（逐字原文用 YRC，翻译用 tlyric，罗马音用 romalrc）

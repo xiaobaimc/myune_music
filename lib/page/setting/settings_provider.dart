@@ -52,6 +52,8 @@ class SettingsProvider with ChangeNotifier {
   static const _audioDeviceIsAutoKey = 'audio_device_is_auto';
   static const _ignorePlaybackErrorsKey = 'ignorePlaybackErrors';
   static const _lyricSourceOrderKey = 'lyricSourceOrder'; // 歌词来源优先级顺序
+  static const _hideLyricInfoLinesKey =
+      'hideLyricInfoLines'; // 过滤歌词元信息行设置的 key
   static const _autoAdjustLyricLayoutKey =
       'autoAdjustLyricLayout'; // 自动调节歌词字体与间距设置的 key
   static const _lyricFontWeightKey = 'lyricFontWeight'; // 歌词字重设置的 key
@@ -94,6 +96,7 @@ class SettingsProvider with ChangeNotifier {
   String? _audioDeviceDesc; // 音频设备描述
   bool _ignorePlaybackErrors = false; // 默认不忽略播放错误
   List<String> _lyricSourceOrder = LyricSource.defaultOrderIds; // 歌词来源优先级顺序
+  bool _hideLyricInfoLines = true; // 默认启用过滤歌词元信息行
   bool _autoAdjustLyricLayout = false; // 默认不自动调节歌词布局
   bool _enableLyricElasticScroll = false;
   bool _enableLyricFloatingAnimation = false;
@@ -166,6 +169,7 @@ class SettingsProvider with ChangeNotifier {
 
   // 歌词来源优先级顺序
   List<String> get lyricSourceOrder => List.unmodifiable(_lyricSourceOrder);
+  bool get hideLyricInfoLines => _hideLyricInfoLines; // 获取是否过滤歌词元信息行
   bool get autoAdjustLyricLayout => _autoAdjustLyricLayout; // 获取是否自动调节歌词布局
   bool get enableLyricElasticScroll => _enableLyricElasticScroll;
   bool get enableLoudness => _enableLoudness;
@@ -270,6 +274,7 @@ class SettingsProvider with ChangeNotifier {
     _audioDeviceName = prefs.getString(_audioDeviceNameKey);
     _audioDeviceDesc = prefs.getString(_audioDeviceDescKey);
     _ignorePlaybackErrors = prefs.getBool(_ignorePlaybackErrorsKey) ?? false;
+    _hideLyricInfoLines = prefs.getBool(_hideLyricInfoLinesKey) ?? true;
     _autoAdjustLyricLayout = prefs.getBool(_autoAdjustLyricLayoutKey) ?? false;
     _enableLyricElasticScroll =
         prefs.getBool(_enableLyricElasticScrollKey) ?? false;
@@ -587,6 +592,14 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(_lyricSourceOrderKey, normalized);
+  }
+
+  void setHideLyricInfoLines(bool value) async {
+    if (_hideLyricInfoLines == value) return;
+    _hideLyricInfoLines = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_hideLyricInfoLinesKey, value);
   }
 
   void setEnableLyricElasticScroll(bool value) async {
