@@ -49,6 +49,7 @@ import 'page/statistics_page/statistics_manager.dart';
 import 'layout/navigation_notifier.dart';
 import 'services/license_service.dart';
 import 'window/app_window.dart';
+import 'window/linux_window_helper.dart';
 import 'window/single_instance.dart';
 
 /// 当前窗口状态管理器，供 MaterialApp.builder 里上报 Flutter 视图尺寸用。
@@ -81,39 +82,60 @@ void main() async {
     final window = AppWindow.instance;
     if (window == null) return;
 
+    final linuxState = Platform.isLinux
+        ? await LinuxWindowHelper.getWindowState()
+        : LinuxWindowState.fallback;
+
     window.titleBarStyle = TitleBarStyle.hidden;
-    window.isWindowControlButtonsVisible = true;
+    if (!Platform.isLinux) {
+      window.isWindowControlButtonsVisible = true;
+    }
 
     if (Platform.isLinux) {
-      // 与保存值同义：Flutter 视图尺寸 == 窗口内容区尺寸
-      window.contentSize = initialSize.toNative();
+      // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后简化
+
+      if (!linuxState.isFitted) {
+        final currentContentSize = window.contentSize.toSize();
+        if (!WindowStateManager.sizeMatches(currentContentSize, initialSize)) {
+          // 与保存值同义：Flutter 视图尺寸 == 窗口内容区尺寸
+          window.contentSize = initialSize.toNative();
+        }
+      }
     } else {
       window.setSize(initialSize.toNative(), false);
     }
-    window.center();
+
+    if (!linuxState.isWayland) {
+      window.center();
+    }
     window.minimumSize = const Size(480, 600).toNative();
 
     if (!Platform.isLinux) {
       window.hasShadow = true;
     }
 
-    // 恢复上次保存的窗口位置
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.containsKey('window_x') && prefs.containsKey('window_y')) {
-      window.position = initialPosition.toNative();
+    // 恢复上次保存的窗口位置（Wayland 不支持客户端定位窗口）
+    if (!linuxState.isWayland) {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.containsKey('window_x') && prefs.containsKey('window_y')) {
+        window.position = initialPosition.toNative();
+      }
     }
 
     window.show();
-    window.focus();
+    if (!Platform.isLinux) {
+      window.focus();
+    }
 
     //  添加监听器 保存窗口大小
     windowState.window = window;
     window.addListener(windowState.onWindowEvent);
 
     if (Platform.isLinux) {
-      // cnativeapi 0.6.2 在 Linux CSD 隐藏标题栏后会延迟触发 shadow gutter 决策，
-      // Wayland 下可能在首帧之后再次改写窗口内容区尺寸，因此首帧后持续确认并重设，
-      // 直到视图尺寸与窗口内容区尺寸稳定后再开启持久化写盘。
+      // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后可评估简化。
+      // cnativeapi 0.6.2 在 Linux CSD 隐藏标题栏后会延迟决策 shadow gutter（约 300ms），
+      // 仅对浮动窗口在稳定后做一次温和校验；平铺态（niri 等）直接跳过，避免高频
+      // resize 触发 Flutter 3.50 Wayland size-allocate 死锁
       WidgetsBinding.instance.addPostFrameCallback((_) {
         windowState.startLinuxStartupRestore(initialSize);
       });
@@ -185,10 +207,13 @@ class _MyAppState extends State<MyApp> {
   final List<MenuItem> _trayMenuItems = <MenuItem>[];
   bool _traySetup = false;
 
+  // TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
   // Linux/Wayland 托盘恢复黑屏临时绕过（Flutter 3.50 #197519 / #196863）
   Timer? _linuxShowNudgeTimer;
   Timer? _linuxShowRestoreTimer;
   Timer? _linuxShowSettleTimer;
+  int _linuxShowNudgeGeneration = 0;
+  bool _linuxViewMarginNudgeActive = false;
 
   @override
   void initState() {
@@ -521,12 +546,17 @@ class _MyAppState extends State<MyApp> {
   }
 
   void _cancelLinuxShowNudge() {
+    _linuxShowNudgeGeneration++;
     _linuxShowNudgeTimer?.cancel();
     _linuxShowNudgeTimer = null;
     _linuxShowRestoreTimer?.cancel();
     _linuxShowRestoreTimer = null;
     _linuxShowSettleTimer?.cancel();
     _linuxShowSettleTimer = null;
+    if (_linuxViewMarginNudgeActive) {
+      _linuxViewMarginNudgeActive = false;
+      unawaited(LinuxWindowHelper.setViewMarginNudge(false));
+    }
     _windowState?.setViewSizePersistenceSuppressed(false);
   }
 
@@ -538,62 +568,105 @@ class _MyAppState extends State<MyApp> {
       window.restore();
     }
     window.show();
-    window.focus();
+    if (!Platform.isLinux) {
+      window.focus();
+    }
     if (wasHiddenOnLinux) {
       _scheduleLinuxSurfaceRefresh(window);
     }
   }
 
-  // TODO: 待 Flutter 3.50.x 合入 https://github.com/flutter/flutter/pull/196862 后移除
-  // Flutter 3.50 在 Linux Wayland 下隐藏窗口会销毁顶层 wl_surface，同尺寸重新show() 时
-  // FlViewRendererSubsurface 在 map 阶段拿不到新 surface 且不会触发
-  // size-allocate，导致黑屏；这里延迟将内容区尺寸临时 +1px 再还原以触发重建
+  // TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
+  // Flutter 3.50 在 Linux Wayland 下隐藏窗口会销毁顶层 wl_surface，同尺寸重新 show() 时
+  // FlViewRendererSubsurface 在 map 阶段拿不到新 surface 且不会触发 size-allocate，
+  // 导致黑屏；这里不再 resize 顶层 GtkWindow（niri 等平铺合成器与最大化窗口会忽略顶层 resize）
+  // 改为在 GTK 侧临时给子控件 FlView 设置 1px margin 再还原，稳定触发 FlView 的 size-allocate
   void _scheduleLinuxSurfaceRefresh(Window window) {
     _cancelLinuxShowNudge();
+    final generation = _linuxShowNudgeGeneration;
     _windowState?.setViewSizePersistenceSuppressed(true);
 
-    _linuxShowNudgeTimer = Timer(const Duration(milliseconds: 60), () {
-      _linuxShowNudgeTimer = null;
-      if (!mounted || !window.isVisible) {
-        _cancelLinuxShowNudge();
-        return;
-      }
-      if (window.isMaximized || window.isFullScreen) {
-        _cancelLinuxShowNudge();
-        return;
-      }
+    void scheduleAttempt({required Duration delay, required bool allowRetry}) {
+      _linuxShowNudgeTimer = Timer(delay, () async {
+        _linuxShowNudgeTimer = null;
+        if (generation != _linuxShowNudgeGeneration ||
+            !mounted ||
+            !window.isVisible) {
+          if (generation == _linuxShowNudgeGeneration) {
+            _cancelLinuxShowNudge();
+          }
+          return;
+        }
 
-      final recorded = _windowState?.viewSize;
-      final rawSize =
-          (recorded != null && recorded.width > 0 && recorded.height > 0)
-          ? recorded
-          : window.contentSize.toSize();
-      if (rawSize.width <= 0 || rawSize.height <= 0) {
-        _cancelLinuxShowNudge();
-        return;
-      }
-      final baseSize = Size(
-        rawSize.width.roundToDouble(),
-        rawSize.height.roundToDouble(),
-      );
-
-      window.contentSize = Size(baseSize.width + 1, baseSize.height).toNative();
-
-      _linuxShowRestoreTimer = Timer(const Duration(milliseconds: 60), () {
-        _linuxShowRestoreTimer = null;
-        if (!mounted || !window.isVisible) {
+        // 仅原生 Wayland 走 FlViewRendererSubsurface，X11/XWayland 无需刷新
+        final state = await LinuxWindowHelper.getWindowState();
+        if (generation != _linuxShowNudgeGeneration ||
+            !mounted ||
+            !window.isVisible) {
+          if (generation == _linuxShowNudgeGeneration) {
+            _cancelLinuxShowNudge();
+          }
+          return;
+        }
+        if (!state.isWayland) {
           _cancelLinuxShowNudge();
           return;
         }
-        window.contentSize = baseSize.toNative();
 
-        // 等窗口尺寸稳定后再恢复持久化写盘，避免把临时 +1px 写入 prefs
-        _linuxShowSettleTimer = Timer(const Duration(milliseconds: 250), () {
-          _linuxShowSettleTimer = null;
-          _windowState?.setViewSizePersistenceSuppressed(false);
-        });
+        final applied = await LinuxWindowHelper.setViewMarginNudge(true);
+        if (generation != _linuxShowNudgeGeneration ||
+            !mounted ||
+            !window.isVisible) {
+          if (applied) {
+            unawaited(LinuxWindowHelper.setViewMarginNudge(false));
+          }
+          if (generation == _linuxShowNudgeGeneration) {
+            _cancelLinuxShowNudge();
+          }
+          return;
+        }
+
+        if (!applied) {
+          if (allowRetry) {
+            scheduleAttempt(
+              delay: const Duration(milliseconds: 100),
+              allowRetry: false,
+            );
+          } else {
+            _cancelLinuxShowNudge();
+          }
+          return;
+        }
+
+        _linuxViewMarginNudgeActive = true;
+
+        // 留出间隔等待重建后的首帧 subsurface 提交完成，再还原 1px margin，
+        // 降低短间隔连续两次 size-allocate 触发 Flutter 3.50 Wayland 死锁（#196663）的概率
+        _linuxShowRestoreTimer = Timer(
+          const Duration(milliseconds: 160),
+          () async {
+            _linuxShowRestoreTimer = null;
+            if (generation != _linuxShowNudgeGeneration) return;
+
+            _linuxViewMarginNudgeActive = false;
+            await LinuxWindowHelper.setViewMarginNudge(false);
+            if (generation != _linuxShowNudgeGeneration || !mounted) return;
+
+            // 等窗口尺寸稳定后再恢复持久化写盘，避免把临时 -1px 写入 prefs
+            _linuxShowSettleTimer = Timer(
+              const Duration(milliseconds: 250),
+              () {
+                _linuxShowSettleTimer = null;
+                if (generation != _linuxShowNudgeGeneration) return;
+                _windowState?.setViewSizePersistenceSuppressed(false);
+              },
+            );
+          },
+        );
       });
-    });
+    }
+
+    scheduleAttempt(delay: const Duration(milliseconds: 80), allowRetry: true);
   }
 
   @override
@@ -660,11 +733,9 @@ class WindowStateManager {
 
   static const double _minWindowWidth = 480;
   static const double _minWindowHeight = 600;
-  static const Duration _linuxRestorePollInterval = Duration(milliseconds: 120);
-  static const Duration _linuxRestoreMinWindow = Duration(milliseconds: 700);
-  static const Duration _linuxRestoreStableHold = Duration(milliseconds: 450);
-  static const Duration _linuxRestoreMaxDuration = Duration(milliseconds: 2200);
-  static const int _linuxRestoreMaxAttempts = 8;
+  // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后可评估简化
+  static const Duration _linuxRestoreCheckDelay = Duration(milliseconds: 450);
+  static const Duration _linuxRestoreSettleDelay = Duration(milliseconds: 400);
 
   Window? window;
 
@@ -695,56 +766,37 @@ class WindowStateManager {
   bool _viewSizePersistenceEnabled = false;
   bool _viewSizePersistenceSuppressed = false;
 
-  // Linux 启动期恢复守护状态
-  Size? _linuxRestoreTarget;
+  // Linux 启动期恢复守护状态（临时方案，等上游合并修复 PR）
   bool _linuxStartupRestoreActive = false;
-  DateTime? _linuxRestoreStartedAt;
-  DateTime? _linuxRestoreMatchedSince;
-  int _linuxRestoreApplyCount = 0;
-  Timer? _linuxRestorePollTimer;
-  Timer? _linuxRestoreReapplyTimer;
-  Timer? _linuxRestoreFinishTimer;
+  int _linuxStartupRestoreGeneration = 0;
+  Timer? _linuxRestoreTimer;
 
   void startLinuxStartupRestore(Size target) {
     if (!Platform.isLinux) return;
     _cancelLinuxStartupRestoreTimers();
-    _linuxRestoreTarget = target;
+    final generation = ++_linuxStartupRestoreGeneration;
     _linuxStartupRestoreActive = true;
     _viewSizePersistenceEnabled = false;
-    _linuxRestoreStartedAt = DateTime.now();
-    _linuxRestoreMatchedSince = null;
-    _linuxRestoreApplyCount = 0;
 
-    _linuxRestorePollTimer = Timer.periodic(
-      _linuxRestorePollInterval,
-      (_) => _checkLinuxStartupRestore(),
-    );
-    _linuxRestoreFinishTimer = Timer(
-      _linuxRestoreMaxDuration,
-      _finishLinuxStartupRestore,
-    );
-    _checkLinuxStartupRestore();
+    _linuxRestoreTimer = Timer(_linuxRestoreCheckDelay, () async {
+      _linuxRestoreTimer = null;
+      if (generation != _linuxStartupRestoreGeneration) return;
+      await _runLinuxStartupRestoreOnce(target, generation);
+    });
   }
 
   void _cancelLinuxStartupRestoreTimers() {
-    _linuxRestorePollTimer?.cancel();
-    _linuxRestorePollTimer = null;
-    _linuxRestoreReapplyTimer?.cancel();
-    _linuxRestoreReapplyTimer = null;
-    _linuxRestoreFinishTimer?.cancel();
-    _linuxRestoreFinishTimer = null;
+    _linuxRestoreTimer?.cancel();
+    _linuxRestoreTimer = null;
   }
 
   void _finishLinuxStartupRestore() {
     _cancelLinuxStartupRestoreTimers();
     _linuxStartupRestoreActive = false;
-    _linuxRestoreTarget = null;
-    _linuxRestoreStartedAt = null;
-    _linuxRestoreMatchedSince = null;
     enableViewSizePersistence();
   }
 
-  static bool _sizeMatches(Size? actual, Size target) {
+  static bool sizeMatches(Size? actual, Size target) {
     if (actual == null) return false;
     return (actual.width - target.width).abs() <= 1.0 &&
         (actual.height - target.height).abs() <= 1.0;
@@ -761,49 +813,38 @@ class WindowStateManager {
     return size;
   }
 
-  void _reapplyLinuxRestoreTarget() {
+  Future<void> _runLinuxStartupRestoreOnce(Size target, int generation) async {
     final win = window;
-    final target = _linuxRestoreTarget;
-    if (!_linuxStartupRestoreActive || win == null || target == null) return;
-    if (win.isMaximized || win.isFullScreen) {
+    if (!_linuxStartupRestoreActive || win == null) {
       _finishLinuxStartupRestore();
       return;
     }
-    if (_linuxRestoreApplyCount >= _linuxRestoreMaxAttempts) return;
-    _linuxRestoreApplyCount++;
-    win.contentSize = target.toNative();
-  }
-
-  void _checkLinuxStartupRestore() {
-    final win = window;
-    final target = _linuxRestoreTarget;
-    if (!_linuxStartupRestoreActive || win == null || target == null) {
+    if (win.isMaximized ||
+        win.isFullScreen ||
+        await LinuxWindowHelper.isWindowFitted()) {
+      if (generation != _linuxStartupRestoreGeneration) return;
       _finishLinuxStartupRestore();
       return;
     }
-    if (win.isMaximized || win.isFullScreen) {
-      _finishLinuxStartupRestore();
-      return;
-    }
+    if (generation != _linuxStartupRestoreGeneration) return;
 
     final viewSize = _currentPlatformViewSize() ?? _viewSize;
     final contentSize = win.contentSize.toSize();
     final bothMatch =
-        _sizeMatches(viewSize, target) && _sizeMatches(contentSize, target);
+        sizeMatches(viewSize, target) && sizeMatches(contentSize, target);
 
-    if (!bothMatch) {
-      _linuxRestoreMatchedSince = null;
-      _reapplyLinuxRestoreTarget();
+    if (bothMatch) {
+      _finishLinuxStartupRestore();
       return;
     }
 
-    final now = DateTime.now();
-    _linuxRestoreMatchedSince ??= now;
-    final startedAt = _linuxRestoreStartedAt ?? now;
-    if (now.difference(startedAt) >= _linuxRestoreMinWindow &&
-        now.difference(_linuxRestoreMatchedSince!) >= _linuxRestoreStableHold) {
+    // 仅对浮动窗口温和修正 1 次，避免高频轮询触发 Wayland size-allocate 死锁
+    win.contentSize = target.toNative();
+    _linuxRestoreTimer = Timer(_linuxRestoreSettleDelay, () {
+      _linuxRestoreTimer = null;
+      if (generation != _linuxStartupRestoreGeneration) return;
       _finishLinuxStartupRestore();
-    }
+    });
   }
 
   void enableViewSizePersistence() {
@@ -825,20 +866,6 @@ class WindowStateManager {
 
     if (_linuxStartupRestoreActive) {
       _viewSize = size;
-      final target = _linuxRestoreTarget;
-      if (target != null && !_sizeMatches(size, target)) {
-        _linuxRestoreMatchedSince = null;
-        if (_linuxRestoreReapplyTimer == null &&
-            _linuxRestoreApplyCount < _linuxRestoreMaxAttempts) {
-          _linuxRestoreReapplyTimer = Timer(
-            const Duration(milliseconds: 80),
-            () {
-              _linuxRestoreReapplyTimer = null;
-              _reapplyLinuxRestoreTarget();
-            },
-          );
-        }
-      }
       return;
     }
 
@@ -868,6 +895,10 @@ class WindowStateManager {
     final pending = _pendingPersistViewSize;
     if (pending == null) return;
     _pendingPersistViewSize = null;
+    final win = window;
+    if (win != null && (win.isMaximized || win.isFullScreen)) return;
+    // 平铺/最大化/全屏窗口尺寸由合成器决定，不覆盖持久化浮动尺寸
+    if (await LinuxWindowHelper.isWindowFitted()) return;
     await _persistViewSize(pending);
   }
 
@@ -889,6 +920,7 @@ class WindowStateManager {
   }
 
   void dispose() {
+    _linuxStartupRestoreGeneration++;
     _cancelLinuxStartupRestoreTimers();
     _resizeTimer?.cancel();
     _resizeTimer = null;

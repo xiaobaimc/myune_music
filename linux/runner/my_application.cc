@@ -4,15 +4,149 @@
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+// （https://github.com/flutter/flutter/pull/196862 / #197519 / #196663）
+constexpr char kLinuxWindowChannelName[] = "myune_music/linux_window";
+
+constexpr int kFittedWindowStates =
+    GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
+    GDK_WINDOW_STATE_TILED | GDK_WINDOW_STATE_TOP_TILED |
+    GDK_WINDOW_STATE_RIGHT_TILED | GDK_WINDOW_STATE_BOTTOM_TILED |
+    GDK_WINDOW_STATE_LEFT_TILED;
+
+}  // namespace
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWidget* window;
+  GtkWidget* view;
+  FlMethodChannel* linux_window_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static gboolean is_window_fitted(GtkWidget* window) {
+  if (!window || !GTK_IS_WIDGET(window)) {
+    return FALSE;
+  }
+  GdkWindow* gdk_window = gtk_widget_get_window(window);
+  if (!gdk_window) {
+    return FALSE;
+  }
+  return (gdk_window_get_state(gdk_window) & kFittedWindowStates) != 0;
+}
+
+static gboolean is_wayland_window(GtkWidget* window) {
+#ifdef GDK_WINDOWING_WAYLAND
+  if (!window || !GTK_IS_WIDGET(window)) {
+    return FALSE;
+  }
+  GdkDisplay* display = gtk_widget_get_display(window);
+  return display && GDK_IS_WAYLAND_DISPLAY(display);
+#else
+  (void)window;
+  return FALSE;
+#endif
+}
+
+// TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
+static gboolean set_view_margin_nudge(GtkWidget* view, gboolean enabled) {
+  if (!view || !GTK_IS_WIDGET(view)) {
+    return FALSE;
+  }
+  if (!enabled) {
+    gtk_widget_set_margin_end(view, 0);
+    gtk_widget_set_margin_bottom(view, 0);
+    return TRUE;
+  }
+  if (!gtk_widget_get_visible(view) || !gtk_widget_get_mapped(view)) {
+    return FALSE;
+  }
+
+  GtkAllocation allocation = {};
+  gtk_widget_get_allocation(view, &allocation);
+  if (allocation.width <= 1 || allocation.height <= 1) {
+    return FALSE;
+  }
+
+  gint min_width = -1;
+  gint min_height = -1;
+  gtk_widget_get_size_request(view, &min_width, &min_height);
+
+  const gint effective_min_width = min_width > 0 ? min_width : 1;
+  const gint effective_min_height = min_height > 0 ? min_height : 1;
+
+  gtk_widget_set_margin_end(view, 0);
+  gtk_widget_set_margin_bottom(view, 0);
+
+  if (allocation.width > effective_min_width + 1) {
+    gtk_widget_set_margin_end(view, 1);
+    return TRUE;
+  }
+  if (allocation.height > effective_min_height + 1) {
+    gtk_widget_set_margin_bottom(view, 1);
+    return TRUE;
+  }
+  gtk_widget_set_margin_end(view, 1);
+  return TRUE;
+}
+
+static void linux_window_method_call_cb(FlMethodChannel* channel,
+                                        FlMethodCall* method_call,
+                                        gpointer user_data) {
+  (void)channel;
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* method = fl_method_call_get_name(method_call);
+  g_autoptr(FlMethodResponse) response = nullptr;
+
+  if (g_strcmp0(method, "getWindowState") == 0) {
+    g_autoptr(FlValue) result = fl_value_new_map();
+    fl_value_set_string_take(result, "isFitted",
+                             fl_value_new_bool(is_window_fitted(self->window)));
+    fl_value_set_string_take(
+        result, "isWayland",
+        fl_value_new_bool(is_wayland_window(self->window)));
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+  } else if (g_strcmp0(method, "isWindowFitted") == 0) {
+    g_autoptr(FlValue) result =
+        fl_value_new_bool(is_window_fitted(self->window));
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+  } else if (g_strcmp0(method, "setViewMarginNudge") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    gboolean enabled = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_BOOL) {
+      enabled = fl_value_get_bool(args);
+    }
+    const gboolean applied = set_view_margin_nudge(self->view, enabled);
+    g_autoptr(FlValue) result = fl_value_new_bool(applied);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+
+  fl_method_call_respond(method_call, response, nullptr);
+}
+
+static void attach_tracked_widget(GtkWidget** slot, GtkWidget* widget) {
+  if (*slot != nullptr) {
+    g_object_remove_weak_pointer(G_OBJECT(*slot),
+                                 reinterpret_cast<gpointer*>(slot));
+    *slot = nullptr;
+  }
+  if (widget != nullptr) {
+    *slot = widget;
+    g_object_add_weak_pointer(G_OBJECT(*slot),
+                              reinterpret_cast<gpointer*>(slot));
+  }
+}
 
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
@@ -37,17 +171,17 @@ static void my_application_activate(GApplication* application) {
     }
   }
 #endif
+  gtk_window_set_title(window, "myune_music");
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
-    gtk_widget_show(GTK_WIDGET(header_bar));
+    // 应用始终使用自定义标题栏（TitleBarStyle.hidden），启动时不先显示原生
+    // GtkHeaderBar，减少随后隐藏标题栏触发的启动期额外 size-allocate
     gtk_header_bar_set_title(header_bar, "myune_music");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
-  } else {
-    gtk_window_set_title(window, "myune_music");
   }
 
-  gtk_window_set_default_size(window, 1280, 720);
+  gtk_window_set_default_size(window, 1150, 620);
   gtk_widget_show(GTK_WIDGET(window));
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
@@ -59,6 +193,20 @@ static void my_application_activate(GApplication* application) {
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  attach_tracked_widget(&self->window, GTK_WIDGET(window));
+  attach_tracked_widget(&self->view, GTK_WIDGET(view));
+  if (self->linux_window_channel != nullptr) {
+    fl_method_channel_set_method_call_handler(self->linux_window_channel,
+                                              nullptr, nullptr, nullptr);
+    g_clear_object(&self->linux_window_channel);
+  }
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->linux_window_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      kLinuxWindowChannelName, FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->linux_window_channel, linux_window_method_call_cb, self, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -103,6 +251,13 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  if (self->linux_window_channel != nullptr) {
+    fl_method_channel_set_method_call_handler(self->linux_window_channel,
+                                              nullptr, nullptr, nullptr);
+    g_clear_object(&self->linux_window_channel);
+  }
+  attach_tracked_widget(&self->view, nullptr);
+  attach_tracked_widget(&self->window, nullptr);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
