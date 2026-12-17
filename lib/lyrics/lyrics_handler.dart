@@ -3,7 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
@@ -25,6 +25,7 @@ import 'parser/krc_parser.dart';
 import 'parser/lyric_converter.dart';
 import 'parser/parsed_models.dart';
 import 'parser/qrc_parser.dart';
+import 'parser/ttml_parser.dart';
 import 'parser/yrc_parser.dart';
 
 class LyricsHandler {
@@ -41,12 +42,17 @@ class LyricsHandler {
   final KrcParser _krcParser = KrcParser();
   final QrcParser _qrcParser = QrcParser();
   final YrcParser _yrcParser = YrcParser();
+  final TtmlParser _ttmlParser = TtmlParser();
 
   List<LyricLine> _rawLyrics = [];
   List<LyricLine> _currentLyrics = [];
   int _currentLyricLineIndex = -1;
+  Set<int> _playingLyricLineIndices = const <int>{};
+  Set<int> _activeLyricLineIndices = const <int>{};
   final StreamController<int> _lyricLineIndexController =
       StreamController<int>.broadcast();
+  final StreamController<Set<int>> _activeLyricIndicesController =
+      StreamController<Set<int>>.broadcast();
 
   int? _lockedLyricIndex;
   Timer? _lockedLyricTimer;
@@ -72,7 +78,10 @@ class LyricsHandler {
 
   List<LyricLine> get currentLyrics => _currentLyrics;
   int get currentLyricLineIndex => _currentLyricLineIndex;
+  Set<int> get activeLyricLineIndices => _activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricLineIndexController.stream;
+  Stream<Set<int>> get activeLyricIndicesStream =>
+      _activeLyricIndicesController.stream;
 
   void _onSettingsChanged() {
     final hideInfo = _settingsProvider.hideLyricInfoLines;
@@ -90,6 +99,8 @@ class LyricsHandler {
     _releaseLockedLyricLine();
     _currentLyrics = _processRawLyrics(_rawLyrics);
     _currentLyricLineIndex = -1;
+    _playingLyricLineIndices = const <int>{};
+    _activeLyricLineIndices = const <int>{};
     _notifyListeners();
     updateLyricLine(_lastKnownPosition);
   }
@@ -124,7 +135,10 @@ class LyricsHandler {
     _rawLyrics = [];
     _currentLyrics = [];
     _currentLyricLineIndex = -1;
+    _playingLyricLineIndices = const <int>{};
+    _activeLyricLineIndices = const <int>{};
     _lyricLineIndexController.add(-1);
+    _activeLyricIndicesController.add(const <int>{});
     _notifyListeners();
   }
 
@@ -132,6 +146,7 @@ class LyricsHandler {
     _settingsProvider.removeListener(_onSettingsChanged);
     _releaseLockedLyricLine();
     _lyricLineIndexController.close();
+    _activeLyricIndicesController.close();
   }
 
   // 点击歌词跳转立刻把当前行切到目标行并短暂锁定
@@ -148,9 +163,15 @@ class LyricsHandler {
       updateLyricLine(_lastKnownPosition);
     });
 
+    final lockedSet = Set<int>.unmodifiable(<int>{index});
+    _playingLyricLineIndices = lockedSet;
     if (_currentLyricLineIndex != index) {
       _currentLyricLineIndex = index;
       _lyricLineIndexController.add(index);
+    }
+    if (!setEquals(_activeLyricLineIndices, lockedSet)) {
+      _activeLyricLineIndices = lockedSet;
+      _activeLyricIndicesController.add(lockedSet);
     }
   }
 
@@ -166,7 +187,10 @@ class LyricsHandler {
     _rawLyrics = [];
     _currentLyrics = []; // 清空之前的歌词
     _currentLyricLineIndex = -1; // 重置歌词行索引
+    _playingLyricLineIndices = const <int>{};
+    _activeLyricLineIndices = const <int>{};
     _lyricLineIndexController.add(-1);
+    _activeLyricIndicesController.add(const <int>{});
     _notifyListeners();
 
     final order = _settingsProvider.lyricSourceOrder;
@@ -188,6 +212,7 @@ class LyricsHandler {
         case LyricSource.externalKrc:
         case LyricSource.externalQrc:
         case LyricSource.externalYrc:
+        case LyricSource.externalTtml:
           await _loadExternalLyrics(songFilePath, source);
           break;
         case LyricSource.online:
@@ -296,6 +321,10 @@ class LyricsHandler {
         // 网易云 YRC 官方就是明文，这里只排除疑似加密/二进制的内容
         if (LyricEncryptionDetector.isEncryptedYrc(text)) return null;
         return _toLyricLines(_yrcParser.parse(text));
+
+      case LyricSource.externalTtml:
+        if (text == null) return null;
+        return _toLyricLines(_ttmlParser.parse(text));
 
       default:
         return null;
@@ -745,7 +774,9 @@ class LyricsHandler {
 
     int firstRealIndex = -1;
     for (int i = 0; i < lines.length; i++) {
-      if (lines[i].isKaraoke || lines[i].texts.isNotEmpty) {
+      if (lines[i].isKaraoke ||
+          lines[i].texts.isNotEmpty ||
+          lines[i].backgroundVocals.isNotEmpty) {
         firstRealIndex = i;
         break;
       }
@@ -757,22 +788,30 @@ class LyricsHandler {
 
     // 检查第零秒到第一句真实歌词之间是否大于 8 秒，如果是则插入间奏
     final firstReal = lines[firstRealIndex];
-    if (firstReal.timestamp.inMilliseconds > 8000) {
+    final firstRealStart = firstReal.effectiveStartTime;
+    if (firstRealStart.inMilliseconds > 8000) {
       result.add(
         LyricLine(
           timestamp: Duration.zero,
+          endTime: firstRealStart,
           texts: [],
           isInterlude: true,
-          interludeDuration: firstReal.timestamp,
+          interludeDuration: firstRealStart,
+          isDuet: firstReal.isDuet,
         ),
       );
     }
+
+    // 维护前缀最晚结束时间，防止重叠对唱误插入间奏
+    Duration maxEndSoFar = Duration.zero;
 
     // 遍历 lines，把真实歌词加入 result，并在真实歌词之间检测并插入间奏
     for (int i = firstRealIndex; i < lines.length; i++) {
       final currentLine = lines[i];
       final isCurrentReal =
-          currentLine.isKaraoke || currentLine.texts.isNotEmpty;
+          currentLine.isKaraoke ||
+          currentLine.texts.isNotEmpty ||
+          currentLine.backgroundVocals.isNotEmpty;
 
       if (isCurrentReal) {
         result.add(currentLine);
@@ -780,49 +819,55 @@ class LyricsHandler {
         // 寻找下一句真实歌词
         int nextRealIndex = -1;
         for (int j = i + 1; j < lines.length; j++) {
-          if (lines[j].isKaraoke || lines[j].texts.isNotEmpty) {
+          if (lines[j].isKaraoke ||
+              lines[j].texts.isNotEmpty ||
+              lines[j].backgroundVocals.isNotEmpty) {
             nextRealIndex = j;
             break;
           }
         }
 
+        // 确定当前真实歌词的结束/清除时间
+        Duration currentEndTime;
+        final explicitEnd = currentLine.effectiveEndTime;
+        if (explicitEnd != null) {
+          currentEndTime = explicitEnd;
+        } else if (nextRealIndex != -1) {
+          // 普通无 endTime 歌词：如果在当前真实行与下一真实行之间存在空歌词占位，则以第一个空歌词时间戳为结束时间
+          Duration? firstEmptyTimestamp;
+          for (int j = i + 1; j < nextRealIndex; j++) {
+            if (!lines[j].isKaraoke &&
+                lines[j].texts.isEmpty &&
+                lines[j].backgroundVocals.isEmpty) {
+              firstEmptyTimestamp = lines[j].timestamp;
+              break;
+            }
+          }
+          currentEndTime =
+              firstEmptyTimestamp ?? lines[nextRealIndex].timestamp;
+        } else {
+          currentEndTime = currentLine.timestamp;
+        }
+
+        if (currentEndTime > maxEndSoFar) {
+          maxEndSoFar = currentEndTime;
+        }
+
         if (nextRealIndex != -1) {
           final nextReal = lines[nextRealIndex];
+          final nextStart = nextReal.effectiveStartTime;
 
-          // 确定当前真实歌词的结束/清除时间
-          Duration currentEndTime;
-          if (currentLine.isKaraoke) {
-            currentEndTime = currentLine.timestamp;
-            if (currentLine.tokens != null) {
-              for (final tokenList in currentLine.tokens!) {
-                for (final token in tokenList) {
-                  if (token.end > currentEndTime) {
-                    currentEndTime = token.end;
-                  }
-                }
-              }
-            }
-          } else {
-            // 普通歌词：如果在当前真实行与下一真实行之间存在空歌词占位，则以第一个空歌词时间戳为结束时间
-            Duration? firstEmptyTimestamp;
-            for (int j = i + 1; j < nextRealIndex; j++) {
-              if (!lines[j].isKaraoke && lines[j].texts.isEmpty) {
-                firstEmptyTimestamp = lines[j].timestamp;
-                break;
-              }
-            }
-            currentEndTime = firstEmptyTimestamp ?? nextReal.timestamp;
-          }
-
-          // 计算空档时间
-          final gap = nextReal.timestamp - currentEndTime;
+          // 计算真实无唱段空档时间
+          final gap = nextStart - maxEndSoFar;
           if (gap.inMilliseconds > 8000) {
             result.add(
               LyricLine(
-                timestamp: currentEndTime,
+                timestamp: maxEndSoFar,
+                endTime: nextStart,
                 texts: [],
                 isInterlude: true,
                 interludeDuration: gap,
+                isDuet: nextReal.isDuet,
               ),
             );
           }
@@ -1146,32 +1191,120 @@ class LyricsHandler {
   }
 
   void updateLyricLine(Duration currentPosition) {
+    final Duration previousPosition = _lastKnownPosition;
     _lastKnownPosition = currentPosition;
 
     if (_currentLyrics.isEmpty) {
+      _playingLyricLineIndices = const <int>{};
       if (_currentLyricLineIndex != -1) {
         _currentLyricLineIndex = -1;
         _lyricLineIndexController.add(-1); // 广播空歌词状态
       }
+      if (_activeLyricLineIndices.isNotEmpty) {
+        _activeLyricLineIndices = const <int>{};
+        _activeLyricIndicesController.add(const <int>{});
+      }
       return;
     }
 
-    // 使用二分查找查找当前歌词行
-    int newIndex = -1;
-    int left = 0;
-    int right = _currentLyrics.length - 1;
+    // 计算当前时刻所有正处于播放区间内的行（区分“正在唱”与“视觉高亮保持”）
+    final playingSet = <int>{};
+    int lastStartedIndex = -1;
 
-    while (left <= right) {
-      final int mid = (left + right) ~/ 2;
-      if (currentPosition >= _currentLyrics[mid].timestamp) {
-        if (mid + 1 >= _currentLyrics.length ||
-            currentPosition < _currentLyrics[mid + 1].timestamp) {
-          newIndex = mid;
+    for (int i = 0; i < _currentLyrics.length; i++) {
+      final line = _currentLyrics[i];
+      final start = line.effectiveStartTime;
+      if (currentPosition < start) {
+        // 列表按主行 timestamp 排序，留出前置背景人声余量后再提前终止
+        if (line.timestamp > currentPosition + const Duration(seconds: 15)) {
           break;
         }
-        left = mid + 1;
+        continue;
+      }
+
+      if (lastStartedIndex == -1 || i > lastStartedIndex) {
+        lastStartedIndex = i;
+      }
+
+      final Duration? explicitEnd = line.effectiveEndTime;
+      if (explicitEnd != null) {
+        if (currentPosition < explicitEnd) {
+          playingSet.add(i);
+        }
       } else {
-        right = mid - 1;
+        // 无显式结束时间的普通行（如标准 LRC）：持续到下一行开始前
+        final bool beforeNext =
+            i + 1 >= _currentLyrics.length ||
+            currentPosition < _currentLyrics[i + 1].effectiveStartTime;
+        if (beforeNext) {
+          playingSet.add(i);
+        }
+      }
+    }
+
+    final bool isSeekOrInitial =
+        currentPosition < previousPosition ||
+        (currentPosition - previousPosition) > const Duration(seconds: 3) ||
+        (_activeLyricLineIndices.isEmpty && _playingLyricLineIndices.isEmpty);
+
+    // - 顺序播放时，已唱完的行不会单独提前熄灭，而是保持高亮，直到有新行进入（或进入间奏）才统一退场；
+    // - 多行重叠对唱时，夹在最早与最晚活跃行之间的非间奏行保持连贯高亮（避免“亮-暗-亮”断层）；
+    // - 滚动锚点取高亮集合中最早（最小下标）的行，确保长句未唱完时不提前滚走
+    final Set<int> highlightedSet;
+    int newIndex;
+
+    if (!isSeekOrInitial) {
+      final newlyStarted = playingSet.difference(_playingLyricLineIndices);
+      if (newlyStarted.isEmpty) {
+        // 没有任何新行开始：保持当前高亮集合与滚动锚点不变（正在唱的继续唱，刚结束的等待下一句一起交接）
+        highlightedSet = Set<int>.from(_activeLyricLineIndices);
+        newIndex = _currentLyricLineIndex;
+      } else {
+        final bool onlyInterlude =
+            playingSet.isNotEmpty &&
+            playingSet.every((i) => _currentLyrics[i].isInterlude);
+        if (onlyInterlude) {
+          highlightedSet = Set<int>.from(playingSet);
+          newIndex = highlightedSet.reduce((a, b) => a < b ? a : b);
+        } else {
+          // 有新歌词行开始：只保留当前仍在唱的行与新开始的行，已结束的旧行统一在此刻退场
+          highlightedSet = playingSet
+              .where((i) => !_currentLyrics[i].isInterlude)
+              .toSet();
+          _fillSandwichedHighlightSpan(highlightedSet);
+          newIndex = highlightedSet.isNotEmpty
+              ? highlightedSet.reduce((a, b) => a < b ? a : b)
+              : lastStartedIndex;
+        }
+      }
+    } else {
+      // 进度跳转或首次定位：无状态重建与顺序播放一致的高亮集合与锚点
+      final realPlaying = playingSet
+          .where((i) => !_currentLyrics[i].isInterlude)
+          .toSet();
+      if (realPlaying.isNotEmpty) {
+        highlightedSet = realPlaying;
+        _fillSandwichedHighlightSpan(highlightedSet);
+        newIndex = highlightedSet.reduce((a, b) => a < b ? a : b);
+      } else if (playingSet.isNotEmpty) {
+        highlightedSet = Set<int>.from(playingSet);
+        newIndex = highlightedSet.reduce((a, b) => a < b ? a : b);
+      } else if (lastStartedIndex >= 0) {
+        highlightedSet = <int>{lastStartedIndex};
+        final anchorStart = _currentLyrics[lastStartedIndex].effectiveStartTime;
+        for (int j = lastStartedIndex - 1; j >= 0; j--) {
+          final line = _currentLyrics[j];
+          if (line.isInterlude) break;
+          final end = line.effectiveEndTime;
+          if (end != null && end > anchorStart) {
+            highlightedSet.add(j);
+          }
+        }
+        _fillSandwichedHighlightSpan(highlightedSet);
+        newIndex = highlightedSet.reduce((a, b) => a < b ? a : b);
+      } else {
+        highlightedSet = <int>{};
+        newIndex = -1;
       }
     }
 
@@ -1179,21 +1312,36 @@ class LyricsHandler {
     if (lockedIndex != null) {
       if (lockedIndex >= _currentLyrics.length) {
         _releaseLockedLyricLine();
-      } else if (newIndex != lockedIndex) {
+      } else if (newIndex != lockedIndex &&
+          !highlightedSet.contains(lockedIndex)) {
         return;
       } else {
         _releaseLockedLyricLine();
       }
     }
 
-    // // 如果当前是暂停状态，则开始播放
-    // if (!_isPlaying) {
-    //   _audioService.player.play();
-    // }
-
+    _playingLyricLineIndices = Set<int>.unmodifiable(playingSet);
+    final frozenHighlighted = Set<int>.unmodifiable(highlightedSet);
     if (newIndex != _currentLyricLineIndex) {
       _currentLyricLineIndex = newIndex;
-      _lyricLineIndexController.add(newIndex); // 广播新索引
+      _lyricLineIndexController.add(newIndex); // 广播新主锚点索引
+    }
+    if (!setEquals(_activeLyricLineIndices, frozenHighlighted)) {
+      _activeLyricLineIndices = frozenHighlighted;
+      _activeLyricIndicesController.add(frozenHighlighted);
+    }
+  }
+
+  // 当同一组重叠对唱跨越多行时（如长句 A 包裹短句 B 与 C），把夹在 [min, max] 之间的非间奏行纳入高亮集合，
+  // 避免两句高亮之间夹着一句发灰发糊的已唱完短句
+  void _fillSandwichedHighlightSpan(Set<int> indices) {
+    if (indices.length < 2) return;
+    final int lo = indices.reduce((a, b) => a < b ? a : b);
+    final int hi = indices.reduce((a, b) => a > b ? a : b);
+    for (int k = lo + 1; k < hi; k++) {
+      if (!_currentLyrics[k].isInterlude) {
+        indices.add(k);
+      }
     }
   }
 }

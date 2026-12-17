@@ -502,13 +502,12 @@ class LyricInfoFilter {
       return null;
     }
 
-    return LyricLine(
-      timestamp: line.timestamp,
+    return line.copyWith(
       texts: newTexts,
       tokens: newTokens,
+      clearTokens: newTokens == null,
       karaokeTextIndices: newKaraokeIndices,
-      isInterlude: line.isInterlude,
-      interludeDuration: line.interludeDuration,
+      clearKaraokeTextIndices: newKaraokeIndices == null,
     );
   }
 

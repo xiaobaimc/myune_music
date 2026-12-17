@@ -53,6 +53,27 @@ const String _plainLrc = '''
 [00:01.00]世界
 ''';
 
+const String _plainTtml = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    itunes:timing="Word">
+  <body>
+    <div>
+      <p begin="00:00.000" end="00:01.000" itunes:key="L1">
+        <span begin="00:00.000" end="00:00.500">你</span>
+        <span begin="00:00.500" end="00:01.000">好</span>
+        <span ttm:role="x-translation" xml:lang="en">Hello</span>
+      </p>
+      <p begin="00:01.000" end="00:02.000" itunes:key="L2">
+        <span begin="00:01.000" end="00:02.000">世界</span>
+      </p>
+    </div>
+  </body>
+</tt>
+''';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -128,19 +149,21 @@ void main() {
         'embedded',
         'qrc',
         'yrc',
+        'ttml',
         'online',
       ]);
       expect(
         LyricSource.normalizeOrder(LyricSource.defaultOrderIds),
         LyricSource.defaultOrderIds,
       );
-      // 默认顺序：内嵌 → 外置LRC → 外置KRC → 外置QRC → 外置YRC → 网络
+      // 默认顺序：内嵌 → 外置LRC → 外置KRC → 外置QRC → 外置YRC → 外置TTML → 网络
       expect(LyricSource.defaultOrderIds, [
         'embedded',
         'lrc',
         'krc',
         'qrc',
         'yrc',
+        'ttml',
         'online',
       ]);
     });
@@ -189,13 +212,18 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.text('内嵌歌词'), findsOneWidget);
       // 列表被 Flexible 约束后可以滚动
-      expect(
-        find.descendant(
-          of: find.byType(ReorderableListView),
-          matching: find.byType(Scrollable),
-        ),
-        findsWidgets,
+      final scrollableFinder = find.descendant(
+        of: find.byType(ReorderableListView),
+        matching: find.byType(Scrollable),
       );
+      expect(scrollableFinder, findsWidgets);
+      // 滚动后能看到外置 TTML 选项
+      await tester.scrollUntilVisible(
+        find.text('外置TTML文件'),
+        100,
+        scrollable: scrollableFinder.first,
+      );
+      expect(find.text('外置TTML文件'), findsOneWidget);
     });
   });
 
@@ -274,6 +302,35 @@ void main() {
       expect(handler.currentLyrics, isNotEmpty);
       expect(handler.currentLyrics.first.texts.first, '你好');
       expect(handler.currentLyrics.any((line) => line.tokens != null), isTrue);
+    });
+
+    test('外置 TTML 逐字歌词可按优先级读取并解析翻译', () async {
+      final songPath = p.join(tempDir.path, 'song.mp3');
+      await File(p.join(tempDir.path, 'song.ttml')).writeAsString(_plainTtml);
+      await File(p.join(tempDir.path, 'song.lrc')).writeAsString(_plainLrc);
+
+      final handler = await buildHandler(['ttml', 'lrc']);
+      await handler.loadLyricsForSong(songPath);
+
+      expect(handler.currentLyrics.length, 2);
+      expect(handler.currentLyrics.first.texts, ['你好', 'Hello']);
+      expect(handler.currentLyrics.first.isKaraoke, isTrue);
+      // 单字逐字行在 TTML Word 模式下仍保留逐字信息
+      expect(handler.currentLyrics[1].isKaraoke, isTrue);
+    });
+
+    test('损坏的外置 TTML 静默退回到下一个来源', () async {
+      final songPath = p.join(tempDir.path, 'song.mp3');
+      await File(
+        p.join(tempDir.path, 'song.ttml'),
+      ).writeAsString('<tt><unclosed>');
+      await File(p.join(tempDir.path, 'song.lrc')).writeAsString(_plainLrc);
+
+      final handler = await buildHandler(['ttml', 'lrc']);
+      await handler.loadLyricsForSong(songPath);
+
+      expect(handler.currentLyrics.length, 2);
+      expect(handler.currentLyrics.first.texts.first, '你好');
     });
 
     test('带 BOM 的外置 LRC 也能读取', () async {

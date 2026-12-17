@@ -10,6 +10,8 @@ crate-type = ["cdylib", "staticlib"]
 flutter_rust_bridge = "=2.10.0"
 
 lofty = "0.23.3"
+encoding_rs = "0.8"
+chardetng = "0.1"
 
 serde = { version = "1", features = ["derive"] }
 

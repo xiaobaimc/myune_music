@@ -146,6 +146,7 @@ class Playlist {
 
 class LyricLine {
   final Duration timestamp;
+  final Duration? endTime;
   final List<String> texts;
 
   final List<List<LyricToken>>? tokens;
@@ -156,16 +157,91 @@ class LyricLine {
   final bool isInterlude;
   final Duration? interludeDuration;
 
+  // 对唱副声部标识
+  final bool isDuet;
+
+  // 挂载在该主行上的背景人声子行
+  final List<LyricLine> backgroundVocals;
+
   LyricLine({
     required this.timestamp,
+    this.endTime,
     required this.texts,
     this.tokens,
     this.karaokeTextIndices,
     this.isInterlude = false,
     this.interludeDuration,
+    this.isDuet = false,
+    this.backgroundVocals = const [],
   });
 
   bool get isKaraoke => tokens != null && tokens!.isNotEmpty;
+
+  // 包含前置背景人声在内的最早开始时间
+  Duration get effectiveStartTime {
+    Duration earliest = timestamp;
+    for (final bg in backgroundVocals) {
+      if (bg.timestamp < earliest) {
+        earliest = bg.timestamp;
+      }
+    }
+    return earliest;
+  }
+
+  // 包含逐字 token 与背景人声在内的最晚结束时间（无显式结束信息时返回 null）
+  Duration? get effectiveEndTime {
+    Duration? latest = endTime;
+    if (isInterlude && interludeDuration != null) {
+      final interludeEnd = timestamp + interludeDuration!;
+      if (latest == null || interludeEnd > latest) {
+        latest = interludeEnd;
+      }
+    }
+    if (tokens != null) {
+      for (final tokenList in tokens!) {
+        for (final token in tokenList) {
+          if (latest == null || token.end > latest) {
+            latest = token.end;
+          }
+        }
+      }
+    }
+    for (final bg in backgroundVocals) {
+      final bgEnd = bg.effectiveEndTime ?? bg.timestamp;
+      if (latest == null || bgEnd > latest) {
+        latest = bgEnd;
+      }
+    }
+    return latest;
+  }
+
+  LyricLine copyWith({
+    Duration? timestamp,
+    Duration? endTime,
+    List<String>? texts,
+    List<List<LyricToken>>? tokens,
+    List<int>? karaokeTextIndices,
+    bool? isInterlude,
+    Duration? interludeDuration,
+    bool? isDuet,
+    List<LyricLine>? backgroundVocals,
+    bool clearTokens = false,
+    bool clearKaraokeTextIndices = false,
+  }) {
+    return LyricLine(
+      timestamp: timestamp ?? this.timestamp,
+      endTime: endTime ?? this.endTime,
+      texts: texts ?? this.texts,
+      tokens: clearTokens ? null : (tokens ?? this.tokens),
+      karaokeTextIndices: clearKaraokeTextIndices
+          ? null
+          : (karaokeTextIndices ?? this.karaokeTextIndices),
+      isInterlude: isInterlude ?? this.isInterlude,
+      interludeDuration: interludeDuration ?? this.interludeDuration,
+      isDuet: isDuet ?? this.isDuet,
+      backgroundVocals: backgroundVocals ?? this.backgroundVocals,
+    );
+  }
 }
 
 class LyricToken {

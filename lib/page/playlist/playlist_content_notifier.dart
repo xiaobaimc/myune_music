@@ -246,7 +246,10 @@ class PlaylistContentNotifier extends ChangeNotifier {
   late final LyricsHandler _lyricsHandler;
   List<LyricLine> get currentLyrics => _lyricsHandler.currentLyrics;
   int get currentLyricLineIndex => _lyricsHandler.currentLyricLineIndex;
+  Set<int> get activeLyricLineIndices => _lyricsHandler.activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricsHandler.lyricLineIndexStream;
+  Stream<Set<int>> get activeLyricIndicesStream =>
+      _lyricsHandler.activeLyricIndicesStream;
 
   // 点击歌词跳转到指定行
   Future<void> seekToLyricLine(int index) async {

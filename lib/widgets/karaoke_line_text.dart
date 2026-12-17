@@ -213,6 +213,22 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     _ticker = createTicker(_onTick)..start();
   }
 
+  static int _styleLayoutHash(TextStyle style) => Object.hash(
+    style.fontFamily,
+    style.fontSize,
+    style.fontWeight,
+    style.fontStyle,
+    style.letterSpacing,
+    style.wordSpacing,
+    style.height,
+    style.textBaseline,
+    style.leadingDistribution,
+    style.fontVariations == null
+        ? null
+        : Object.hashAll(style.fontVariations!),
+    style.fontFeatures == null ? null : Object.hashAll(style.fontFeatures!),
+  );
+
   @override
   void didUpdateWidget(covariant KaraokeLineText oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -224,10 +240,11 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
       // 从暂停恢复播放：以当前音频时间重新起算
       _lastAudioUpdate = DateTime.now();
     }
-    if (oldWidget.baseStyle != widget.baseStyle ||
+    if (_styleLayoutHash(oldWidget.baseStyle) !=
+            _styleLayoutHash(widget.baseStyle) ||
         oldWidget.textAlign != widget.textAlign ||
         !identical(oldWidget.tokens, widget.tokens)) {
-      _layoutKey = ''; // 样式/文本变化，几何必须重算
+      _layoutKey = ''; // 仅影响排版的样式/文本变化时才重算几何，模糊与颜色变化不触发布局
     }
   }
 
@@ -269,7 +286,8 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
         ? maxWidth.toStringAsFixed(2)
         : 'inf';
     final String key =
-        '${_fullText.hashCode}|$widthKey|${style.hashCode}'
+        '${_fullText.hashCode}|$widthKey|${_styleLayoutHash(style)}'
+        '|${widget.textAlign.name}'
         '|${textScaler.hashCode}|${textDirection.name}'
         '|${locale?.toLanguageTag() ?? ''}'
         '|${textHeightBehavior.hashCode}|${textWidthBasis.name}'
