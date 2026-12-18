@@ -39,6 +39,7 @@ const Curve _kLyricFollowScrollCurve = Curves.easeInOut;
 
 class LyricsWidget extends StatefulWidget {
   final List<LyricLine> lyrics;
+  final LyricCredits? credits;
   final int currentIndex;
   final Set<int>? activeIndices;
   final int maxLinesPerLyric; // 最大行数
@@ -47,6 +48,7 @@ class LyricsWidget extends StatefulWidget {
   const LyricsWidget({
     super.key,
     required this.lyrics,
+    this.credits,
     required this.currentIndex,
     this.activeIndices,
     this.maxLinesPerLyric = 1,
@@ -105,6 +107,17 @@ class _LyricsWidgetState extends State<LyricsWidget>
       (w.currentIndex >= 0 ? <int>{w.currentIndex} : const <int>{});
 
   Set<int> get _effectiveActiveIndices => _activeIndicesFor(widget);
+
+  bool get _hasCreditsFooter =>
+      widget.lyrics.isNotEmpty &&
+      widget.credits != null &&
+      widget.credits!.isNotEmpty;
+
+  int get _elasticItemCount =>
+      widget.lyrics.length + (_hasCreditsFooter ? 1 : 0);
+
+  bool _isFooterElasticIndex(int index) =>
+      _hasCreditsFooter && index == widget.lyrics.length;
 
   static bool _detectDuetLines(List<LyricLine> lyrics) {
     for (final line in lyrics) {
@@ -354,6 +367,15 @@ class _LyricsWidgetState extends State<LyricsWidget>
       // 直接点亮，不播放淡入
       _scheduleHighlightFadeToLit();
       return;
+    }
+
+    if (widget.credits != oldWidget.credits) {
+      if (_elasticControllers.length != _elasticItemCount) {
+        _resetElasticState();
+      } else {
+        _elasticRowCache.remove(widget.lyrics.length);
+        _elasticNeedsMeasure = true;
+      }
     }
 
     final Set<int> oldActive = _activeIndicesFor(oldWidget);
@@ -645,13 +667,52 @@ class _LyricsWidgetState extends State<LyricsWidget>
     return (visualRanks[index] - currentRank).abs();
   }
 
+  int _visualDistanceForFooter(List<int> visualRanks) {
+    if (visualRanks.isEmpty) return 0;
+    final int lastIdx = widget.lyrics.length - 1;
+    final int footerRank =
+        visualRanks[lastIdx] + (_isCollapsedInterlude(lastIdx) ? 0 : 1);
+    final active = _effectiveActiveIndices;
+    if (active.isNotEmpty) {
+      int maxRank = 0;
+      bool found = false;
+      for (final idx in active) {
+        if (idx < 0 || idx >= visualRanks.length) continue;
+        final r = visualRanks[idx];
+        if (!found || r > maxRank) {
+          maxRank = r;
+          found = true;
+        }
+      }
+      if (found) {
+        return math.max(0, footerRank - maxRank);
+      }
+    }
+    final int currentIndex = widget.currentIndex;
+    final int currentRank =
+        currentIndex >= 0 && currentIndex < visualRanks.length
+        ? visualRanks[currentIndex]
+        : 0;
+    return math.max(0, footerRank - currentRank);
+  }
+
+  double _calculateFooterBlurSigma(
+    int distance,
+    bool shouldBlur,
+    double blurStrength,
+  ) {
+    // 唱到最后一句（或手动滚动）时保持清晰，方便阅读创作者信息；更远处柔和参与梯度模糊
+    if (!shouldBlur || distance <= 1) return 0.0;
+    return _calculateSigma(distance - 1, shouldBlur, false, blurStrength);
+  }
+
   // 间奏行展开时的高度
   double _interludeRowHeight(double fontSize, double lyricVerticalSpacing) =>
       fontSize * 1.5 + (lyricVerticalSpacing + 0.4 * (fontSize / 2)) * 2;
 
   // 把间奏行当前该有多高提前写进弹性布局
   void _applyElasticInterludeHeights() {
-    if (_elasticItemHeights.length != widget.lyrics.length) return;
+    if (_elasticItemHeights.length != _elasticItemCount) return;
 
     final double fontSize = _lastFontSize ?? 20.0;
     final double spacing = _lastLyricVerticalSpacing ?? 6.0;
@@ -1152,9 +1213,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
           final bool isSecondaryLine =
               tokenGroupIndex == null || tokenGroupIndex > 0;
           final String displayText = tokenGroupIndex != null
-              ? line.tokens![tokenGroupIndex]
-                    .map((LyricToken token) => token.text)
-                    .join()
+              ? KaraokeLineText.displayTextOf(line.tokens![tokenGroupIndex])
               : line.texts[i];
           lineWidget = AnimatedLyricBlur(
             targetSigma: blurSigma,
@@ -1458,6 +1517,91 @@ class _LyricsWidgetState extends State<LyricsWidget>
     return itemWidget;
   }
 
+  Widget _buildCreditsFooter({
+    required int distance,
+    required double maxWidth,
+    required double fontSize,
+    required FontWeight fontWeight,
+    required double lyricVerticalSpacing,
+    required TextAlign lyricAlignment,
+    required bool shouldBlur,
+    required ColorScheme colorScheme,
+    required double blurStrength,
+    Duration blurDuration = kLyricBlurTransitionDuration,
+    Curve blurCurve = kLyricBlurTransitionCurve,
+    Duration blurDelay = Duration.zero,
+  }) {
+    final credits = widget.credits;
+    if (credits == null || credits.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final TextAlign effectiveAlignment = _hasDuetLines
+        ? TextAlign.left
+        : lyricAlignment;
+    final double blurSigma = _calculateFooterBlurSigma(
+      distance,
+      shouldBlur,
+      blurStrength,
+    );
+    final double creditFontSize = math.max(12.0, fontSize * 0.72);
+    final Color creditColor = colorScheme.onSurfaceVariant.withValues(
+      alpha: _kIdleMainLineAlpha,
+    );
+    final List<String> lines = <String>[
+      if (credits.songwriters.isNotEmpty)
+        '创作者：${credits.songwriters.join('、')}',
+      if (credits.lyricAuthors.isNotEmpty)
+        '歌词作者：${credits.lyricAuthors.join('、')}',
+    ];
+
+    return Padding(
+      padding: EdgeInsets.only(
+        top: lyricVerticalSpacing + 0.4 * (fontSize / 2) + 8,
+        bottom: lyricVerticalSpacing + 0.4 * (fontSize / 2),
+        left: 4,
+        right: 4,
+      ),
+      child: Align(
+        alignment: _getAlignmentFromTextAlign(effectiveAlignment),
+        child: SizedBox(
+          width: maxWidth,
+          child: Padding(
+            padding: _kLyricButtonPadding,
+            child: AnimatedLyricBlur(
+              targetSigma: blurSigma,
+              duration: blurDuration,
+              curve: blurCurve,
+              delay: blurDelay,
+              builder: (double sigma) {
+                final style = buildLyricTextStyle(
+                  lineColor: creditColor,
+                  fontSize: creditFontSize,
+                  fontWeight: fontWeight,
+                  blurSigma: sigma,
+                );
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (int i = 0; i < lines.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 6),
+                      Text(
+                        lines[i],
+                        textAlign: effectiveAlignment,
+                        style: style,
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildElasticLyrics({
     required double viewportHeight,
     required double maxWidth,
@@ -1472,7 +1616,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
     bool enableFloating = true,
     required List<int> visualRanks,
   }) {
-    if (_elasticControllers.length != widget.lyrics.length) {
+    if (_elasticControllers.length != _elasticItemCount) {
       _resetElasticState();
     }
 
@@ -1502,6 +1646,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
     // 变化时需要重建行内容
     final int configHash = Object.hash(
       widget.lyrics,
+      widget.credits,
       widget.maxLinesPerLyric,
       _hasDuetLines,
       maxWidth,
@@ -1563,24 +1708,36 @@ class _LyricsWidgetState extends State<LyricsWidget>
                 height: contentHeight,
                 child: Stack(
                   clipBehavior: Clip.none,
-                  children: List.generate(widget.lyrics.length, (index) {
+                  children: List.generate(_elasticItemCount, (index) {
                     final AnimationController controller =
                         _elasticControllers[index];
-                    final int distance = _visualDistance(index, visualRanks);
-                    final bool isActiveRow = _effectiveActiveIndices.contains(
-                      index,
-                    );
+                    final bool isFooter = _isFooterElasticIndex(index);
+                    final int distance = isFooter
+                        ? _visualDistanceForFooter(visualRanks)
+                        : _visualDistance(index, visualRanks);
+                    final bool isActiveRow =
+                        !isFooter && _effectiveActiveIndices.contains(index);
                     // 当前活跃行或正在退场的行不能进行缓存
                     final bool isExitingRow =
-                        !isActiveRow && _exitingLines.containsKey(index);
+                        !isFooter &&
+                        !isActiveRow &&
+                        _exitingLines.containsKey(index);
+                    final double rowSigma = isFooter
+                        ? _calculateFooterBlurSigma(
+                            distance,
+                            shouldBlur,
+                            blurStrength,
+                          )
+                        : _calculateSigma(
+                            distance,
+                            shouldBlur,
+                            isActiveRow,
+                            blurStrength,
+                          );
                     final int rowHash = Object.hash(
                       index,
-                      _calculateSigma(
-                        distance,
-                        shouldBlur,
-                        isActiveRow,
-                        blurStrength,
-                      ),
+                      isFooter,
+                      rowSigma,
                       configHash,
                     );
                     final _ElasticRowCacheEntry? cached =
@@ -1607,23 +1764,38 @@ class _LyricsWidgetState extends State<LyricsWidget>
                                       .toInt(),
                             )
                           : Duration.zero;
-                      row = _buildLyricItem(
-                        lyricIndex: index,
-                        distance: distance,
-                        maxWidth: maxWidth,
-                        fontSize: fontSize,
-                        fontWeight: fontWeight,
-                        lyricVerticalSpacing: lyricVerticalSpacing,
-                        lyricAlignment: lyricAlignment,
-                        shouldBlur: shouldBlur,
-                        colorScheme: colorScheme,
-                        blurStrength: blurStrength,
-                        enableFloating: enableFloating,
-                        isElasticMode: true,
-                        blurDuration: elasticBlurDuration,
-                        blurCurve: elasticBlurCurve,
-                        blurDelay: blurDelay,
-                      );
+                      row = isFooter
+                          ? _buildCreditsFooter(
+                              distance: distance,
+                              maxWidth: maxWidth,
+                              fontSize: fontSize,
+                              fontWeight: fontWeight,
+                              lyricVerticalSpacing: lyricVerticalSpacing,
+                              lyricAlignment: lyricAlignment,
+                              shouldBlur: shouldBlur,
+                              colorScheme: colorScheme,
+                              blurStrength: blurStrength,
+                              blurDuration: elasticBlurDuration,
+                              blurCurve: elasticBlurCurve,
+                              blurDelay: blurDelay,
+                            )
+                          : _buildLyricItem(
+                              lyricIndex: index,
+                              distance: distance,
+                              maxWidth: maxWidth,
+                              fontSize: fontSize,
+                              fontWeight: fontWeight,
+                              lyricVerticalSpacing: lyricVerticalSpacing,
+                              lyricAlignment: lyricAlignment,
+                              shouldBlur: shouldBlur,
+                              colorScheme: colorScheme,
+                              blurStrength: blurStrength,
+                              enableFloating: enableFloating,
+                              isElasticMode: true,
+                              blurDuration: elasticBlurDuration,
+                              blurCurve: elasticBlurCurve,
+                              blurDelay: blurDelay,
+                            );
                       if (isActiveRow || isExitingRow) {
                         _elasticRowCache.remove(index);
                       } else {
@@ -1787,8 +1959,11 @@ class _LyricsWidgetState extends State<LyricsWidget>
         final int paddingItemCount = addLyricPadding ? 1 : 0;
         // 实际的歌词行数
         final int actualLyricsCount = widget.lyrics.length;
-        // 总的项数（包括填充项）
-        final int totalItemCount = actualLyricsCount + 2 * paddingItemCount;
+        // 尾部创作者信息项（TTML 等含创作者元数据时显示）
+        final int footerItemCount = _hasCreditsFooter ? 1 : 0;
+        // 总的项数（包括填充项与尾部创作者项）
+        final int totalItemCount =
+            actualLyricsCount + footerItemCount + 2 * paddingItemCount;
 
         if (enableLyricElasticScroll) {
           return _buildElasticLyrics(
@@ -1827,8 +2002,25 @@ class _LyricsWidgetState extends State<LyricsWidget>
                   );
                 }
 
+                // 处理尾部创作者信息项
+                if (_hasCreditsFooter &&
+                    index == actualLyricsCount + paddingItemCount) {
+                  return _buildCreditsFooter(
+                    distance: _visualDistanceForFooter(visualRanks),
+                    maxWidth: maxWidth,
+                    fontSize: fontSize,
+                    fontWeight: lyricFontWeight,
+                    lyricVerticalSpacing: lyricVerticalSpacing,
+                    lyricAlignment: lyricAlignment,
+                    shouldBlur: shouldBlur,
+                    colorScheme: colorScheme,
+                    blurStrength: lyricBlurStrength,
+                  );
+                }
+
                 // 处理底部填充项
-                if (index >= actualLyricsCount + paddingItemCount) {
+                if (index >=
+                    actualLyricsCount + footerItemCount + paddingItemCount) {
                   return SizedBox(
                     height:
                         MediaQuery.of(context).size.height *
@@ -1963,7 +2155,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
   // 测量每个歌词项的实际高度
   void _measureElasticItems(double topPadding, double viewportHeight) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _elasticItemKeys.length != widget.lyrics.length) return;
+      if (!mounted || _elasticItemKeys.length != _elasticItemCount) return;
 
       bool changed = false;
       for (int i = 0; i < _elasticItemKeys.length; i++) {
@@ -1977,13 +2169,15 @@ class _LyricsWidgetState extends State<LyricsWidget>
             _elasticItemHeights[i] = height;
             changed = true;
             // 若前置背景人声折叠导致顶部高度变小，立即补偿当前行控制器的瞬时 Y，避免主唱文字瞬间上跳
-            final line = widget.lyrics[i];
-            if (height < oldHeight &&
-                line.backgroundVocals.any(
-                  (bg) => bg.timestamp < line.timestamp,
-                ) &&
-                i < _elasticControllers.length) {
-              _elasticControllers[i].value += (oldHeight - height);
+            if (i < widget.lyrics.length) {
+              final line = widget.lyrics[i];
+              if (height < oldHeight &&
+                  line.backgroundVocals.any(
+                    (bg) => bg.timestamp < line.timestamp,
+                  ) &&
+                  i < _elasticControllers.length) {
+                _elasticControllers[i].value += (oldHeight - height);
+              }
             }
           }
         }
@@ -2100,7 +2294,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
     if (targetIndex < 0) return;
 
     final double vh = viewportHeight ?? _currentViewportHeight;
-    for (int i = 0; i < widget.lyrics.length; i++) {
+    for (int i = 0; i < _elasticItemCount; i++) {
       if (i >= _elasticControllers.length) break;
       // 仍在波浪延迟队列中的行，待其定时触发时会自动读取最新目标 Y
       if (_elasticPendingIndices.contains(i)) continue;
@@ -2134,7 +2328,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
       virtualLineHeight: virtualLineHeight,
     );
 
-    for (int i = 0; i < widget.lyrics.length; i++) {
+    for (int i = 0; i < _elasticItemCount; i++) {
       if (i >= _elasticControllers.length) break;
 
       final double targetY = _computeElasticTargetY(i, vh);
@@ -2209,7 +2403,8 @@ class _LyricsWidgetState extends State<LyricsWidget>
   double _virtualElasticLineHeight() {
     double total = 0.0;
     int count = 0;
-    for (int i = 0; i < _elasticItemHeights.length; i++) {
+    final int limit = math.min(widget.lyrics.length, _elasticItemHeights.length);
+    for (int i = 0; i < limit; i++) {
       if (_isCollapsedInterlude(i)) continue;
       final double height = _elasticItemHeights[i];
       if (height > 0) {
@@ -2328,7 +2523,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
 
   bool get _hasElasticItems =>
       widget.lyrics.isNotEmpty &&
-      _elasticControllers.length == widget.lyrics.length;
+      _elasticControllers.length == _elasticItemCount;
 
   // 弹性滚动定位用的目标行：无高亮行（如首句前奏阶段 currentIndex == -1）时锚定到第 0 行
   int get _elasticTargetIndex {
@@ -2360,18 +2555,19 @@ class _LyricsWidgetState extends State<LyricsWidget>
     _elasticPendingIndices.clear();
     _elasticRowCache.clear();
     _disposeElasticControllers();
+    final int itemCount = _elasticItemCount;
     _elasticItemKeys
       ..clear()
-      ..addAll(List.generate(widget.lyrics.length, (_) => GlobalKey()));
+      ..addAll(List.generate(itemCount, (_) => GlobalKey()));
     _elasticItemHeights
       ..clear()
-      ..addAll(List.filled(widget.lyrics.length, _estimatedElasticItemHeight));
+      ..addAll(List.filled(itemCount, _estimatedElasticItemHeight));
     _elasticBaseYPositions
       ..clear()
-      ..addAll(List.filled(widget.lyrics.length, 0));
+      ..addAll(List.filled(itemCount, 0));
     _elasticControllers.addAll(
       List.generate(
-        widget.lyrics.length,
+        itemCount,
         (index) => AnimationController.unbounded(vsync: this),
       ),
     );
@@ -2429,11 +2625,13 @@ class LyricsView extends StatelessWidget {
             final currentLyricLineIndex =
                 playlistNotifier.currentLyricLineIndex;
             final currentLyrics = playlistNotifier.currentLyrics;
+            final currentLyricsCredits = playlistNotifier.currentLyricsCredits;
             final activeIndices =
                 activeSnapshot.data ?? playlistNotifier.activeLyricLineIndices;
 
             final lyricsWidget = LyricsWidget(
               lyrics: currentLyrics,
+              credits: currentLyricsCredits,
               currentIndex: currentLyricLineIndex,
               activeIndices: activeIndices,
               maxLinesPerLyric: maxLinesPerLyric,

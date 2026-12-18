@@ -93,11 +93,19 @@ class ParsedLyrics {
   final List<ParsedLine> translationLines;
   final List<ParsedLine> romajiLines;
 
+  // 歌曲创作者（例如 TTML <iTunesMetadata><songwriters><songwriter>）
+  final List<String> songwriters;
+
+  // 歌词作者 / 贡献者（例如 AMLL <amll:meta key="ttmlAuthorGithubLogin" / "ttmlAuthorGithub">）
+  final List<String> lyricAuthors;
+
   const ParsedLyrics({
     this.tags = const {},
     required this.lines,
     this.translationLines = const [],
     this.romajiLines = const [],
+    this.songwriters = const [],
+    this.lyricAuthors = const [],
   });
 
   // 是否包含逐字时间戳

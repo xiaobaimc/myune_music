@@ -70,36 +70,314 @@ class KaraokeLineText extends StatefulWidget {
   // 长音节辉光；null 表示不发光
   final LyricGlowStyle? glow;
 
+  // 长音节强调阈值：仅对空格划分出的短独立词触发
+  static const double _kEmphasisMinTokenMs = 1000.0;
+  static const int _kEmphasisMaxWordChars = 7;
+
+  static String _stripPauseChars(String text) =>
+      text.contains('\u200B') ? text.replaceAll('\u200B', '') : text;
+
+  // 将 token 列表拼接为干净的展示文本
+  static String displayTextOf(List<LyricToken> tokens) =>
+      tokens.map((LyricToken token) => _stripPauseChars(token.text)).join();
+
+  // 判定单个 token 是否是满足长音节强调条件的独立词，并返回其可见核心字符区间
+  @visibleForTesting
+  static ({int visStart, int visEnd})? resolveEmphasisSpan({
+    required String fullText,
+    required int startChar,
+    required int endChar,
+    required double durationMs,
+  }) {
+    if (durationMs < _kEmphasisMinTokenMs ||
+        startChar < 0 ||
+        endChar > fullText.length ||
+        endChar <= startChar) {
+      return null;
+    }
+
+    int visStart = startChar;
+    while (visStart < endChar &&
+        _isBoundaryOrPause(fullText.codeUnitAt(visStart))) {
+      visStart++;
+    }
+    int visEnd = endChar;
+    while (visEnd > visStart &&
+        _isBoundaryOrPause(fullText.codeUnitAt(visEnd - 1))) {
+      visEnd--;
+    }
+    if (visStart >= visEnd) {
+      return null;
+    }
+
+    // 词内部不能包含空白（避免多词合并的单个 token 误触发）
+    for (int idx = visStart; idx < visEnd; idx++) {
+      if (_isWordSeparator(fullText.codeUnitAt(idx))) {
+        return null;
+      }
+    }
+
+    // 跳过零宽停顿符 \u200B，检查左右是否为行首/行尾或空格
+    int prev = visStart - 1;
+    while (prev >= 0 && _isZeroWidthPause(fullText.codeUnitAt(prev))) {
+      prev--;
+    }
+    final bool hasLeftBoundary =
+        prev < 0 || _isWordSeparator(fullText.codeUnitAt(prev));
+    if (!hasLeftBoundary) return null;
+
+    int next = visEnd;
+    while (next < fullText.length &&
+        _isZeroWidthPause(fullText.codeUnitAt(next))) {
+      next++;
+    }
+    final bool hasRightBoundary =
+        next >= fullText.length || _isWordSeparator(fullText.codeUnitAt(next));
+    if (!hasRightBoundary) return null;
+
+    int visibleChars = 0;
+    for (final int rune in fullText.substring(visStart, visEnd).runes) {
+      if (!_isZeroWidthPause(rune)) {
+        visibleChars++;
+      }
+    }
+    if (visibleChars <= 0 || visibleChars > _kEmphasisMaxWordChars) {
+      return null;
+    }
+
+    return (visStart: visStart, visEnd: visEnd);
+  }
+
+  /// 将原始音节 token 序列按空格分词边界聚合成运动/强调单元：
+  /// - 英文、韩文等空格分词语种：跨过音节间的 `\u200B` 停顿合并为完整单词，
+  ///   若单个 token 内含词间空格（如连读 `ma` + `ke it`）则按字数比例切开归属各自单词；
+  /// - 中文汉字 / 日文假名：保持单 token 不跨字合并，保留逐字波浪上浮且避免误触发辉光。
+  @visibleForTesting
+  static List<KaraokeWordUnit> buildWordUnits(List<LyricToken> tokens) {
+    if (tokens.isEmpty) return const <KaraokeWordUnit>[];
+
+    final List<String> cleanedTexts = <String>[
+      for (final LyricToken t in tokens) _stripPauseChars(t.text),
+    ];
+    final String fullText = cleanedTexts.join();
+    final List<KaraokeWordUnit> units = <KaraokeWordUnit>[];
+
+    int? openStartChar;
+    int? openEndChar;
+    double openStartMs = 0.0;
+    double openEndMs = 0.0;
+
+    void emitUnit(int startChar, int endChar, double startMs, double endMs) {
+      if (endChar <= startChar) return;
+      final ({int visStart, int visEnd})? emphasisSpan = resolveEmphasisSpan(
+        fullText: fullText,
+        startChar: startChar,
+        endChar: endChar,
+        durationMs: endMs - startMs,
+      );
+      units.add(
+        KaraokeWordUnit(
+          startChar: startChar,
+          endChar: endChar,
+          startMs: startMs,
+          endMs: endMs,
+          emphasisSpan: emphasisSpan,
+        ),
+      );
+    }
+
+    void flushOpen() {
+      if (openStartChar != null && openEndChar != null) {
+        emitUnit(openStartChar!, openEndChar!, openStartMs, openEndMs);
+      }
+      openStartChar = null;
+      openEndChar = null;
+      openStartMs = 0.0;
+      openEndMs = 0.0;
+    }
+
+    int charCursor = 0;
+    for (int i = 0; i < tokens.length; i++) {
+      final LyricToken token = tokens[i];
+      final int len = cleanedTexts[i].length;
+      final int startChar = charCursor;
+      final int endChar = charCursor + len;
+      charCursor = endChar;
+      if (len == 0) continue;
+
+      final double startMs = token.start.inMicroseconds / 1000.0;
+      double endMs = token.end.inMicroseconds / 1000.0;
+      if (endMs <= startMs) {
+        final double? nextStart = i + 1 < tokens.length
+            ? tokens[i + 1].start.inMicroseconds / 1000.0
+            : null;
+        endMs = (nextStart != null && nextStart > startMs)
+            ? nextStart
+            : startMs;
+      }
+
+      // 计算 token 内部可见区间，用于跨词连读 token（如 "ke it "）按比例插值时间
+      int tokVisStart = startChar;
+      while (tokVisStart < endChar &&
+          _isBoundaryOrPause(fullText.codeUnitAt(tokVisStart))) {
+        tokVisStart++;
+      }
+      int tokVisEnd = endChar;
+      while (tokVisEnd > tokVisStart &&
+          _isBoundaryOrPause(fullText.codeUnitAt(tokVisEnd - 1))) {
+        tokVisEnd--;
+      }
+      final int tokVisLen = tokVisEnd - tokVisStart;
+      final double tokDuration = endMs - startMs;
+
+      int p = startChar;
+      while (p < endChar) {
+        final int codeUnit = fullText.codeUnitAt(p);
+        if (_isWordSeparator(codeUnit)) {
+          flushOpen();
+          p++;
+          continue;
+        }
+        if (_isZeroWidthPause(codeUnit)) {
+          // 音节间的零宽停顿不截断正在聚合的单词
+          p++;
+          continue;
+        }
+
+        int q = p + 1;
+        while (q < endChar && !_isWordSeparator(fullText.codeUnitAt(q))) {
+          q++;
+        }
+        // 裁掉片段尾部可能紧贴的零宽停顿符
+        int sliceEnd = q;
+        while (sliceEnd > p &&
+            _isZeroWidthPause(fullText.codeUnitAt(sliceEnd - 1))) {
+          sliceEnd--;
+        }
+
+        final double sliceStartMs;
+        final double sliceEndMs;
+        if (tokVisLen > 0 && (p > tokVisStart || sliceEnd < tokVisEnd)) {
+          sliceStartMs =
+              startMs + tokDuration * ((p - tokVisStart) / tokVisLen);
+          sliceEndMs =
+              startMs + tokDuration * ((sliceEnd - tokVisStart) / tokVisLen);
+        } else {
+          sliceStartMs = startMs;
+          sliceEndMs = endMs;
+        }
+
+        final String sliceText = fullText.substring(p, sliceEnd);
+        if (_containsContinuousScript(sliceText)) {
+          // 汉字/假名不跨 token 合并，保持逐字上浮
+          flushOpen();
+          emitUnit(p, sliceEnd, sliceStartMs, sliceEndMs);
+        } else if (openStartChar == null) {
+          openStartChar = p;
+          openEndChar = sliceEnd;
+          openStartMs = sliceStartMs;
+          openEndMs = sliceEndMs;
+        } else {
+          openEndChar = sliceEnd;
+          if (sliceStartMs < openStartMs) openStartMs = sliceStartMs;
+          if (sliceEndMs > openEndMs) openEndMs = sliceEndMs;
+        }
+
+        p = q;
+      }
+    }
+
+    flushOpen();
+    return units;
+  }
+
+  static bool _isZeroWidthPause(int codeUnit) => codeUnit == 0x200B;
+
+  static bool _isWordSeparator(int codeUnit) =>
+      codeUnit == 0x20 || // 普通空格
+      codeUnit == 0x09 || // Tab
+      codeUnit == 0x0A || // LF
+      codeUnit == 0x0D || // CR
+      codeUnit == 0x00A0 || // NBSP
+      codeUnit == 0x3000; // 全角空格
+
+  static bool _isBoundaryOrPause(int codeUnit) =>
+      _isWordSeparator(codeUnit) || _isZeroWidthPause(codeUnit);
+
+  // 仅覆盖无空格连续书写的汉字与日文假名（不含韩文，韩文以空格分词可正常按词合并）
+  static bool _containsContinuousScript(String text) {
+    for (final int rune in text.runes) {
+      if (_isContinuousScriptRune(rune)) return true;
+    }
+    return false;
+  }
+
+  static bool _isContinuousScriptRune(int rune) =>
+      (rune >= 0x3040 && rune <= 0x30FF) || // 平假名 / 片假名
+      (rune >= 0x31F0 && rune <= 0x31FF) || // 片假名扩展
+      (rune >= 0x3400 && rune <= 0x4DBF) || // 汉字扩展 A
+      (rune >= 0x4E00 && rune <= 0x9FFF) || // 汉字基本区
+      (rune >= 0xF900 && rune <= 0xFAFF) || // 兼容汉字
+      (rune >= 0xFF66 && rune <= 0xFF9F) || // 半角片假名
+      (rune >= 0x20000 && rune <= 0x2FA1F); // 汉字扩展 B 及以后
+
   @override
   State<KaraokeLineText> createState() => _KaraokeLineTextState();
 }
 
-class _TokenGeometry {
-  const _TokenGeometry({
-    required this.tokenIndex,
+/// 按空格分词边界聚合后的单词/运动单元（供上浮与长音节强调共用）
+@visibleForTesting
+class KaraokeWordUnit {
+  const KaraokeWordUnit({
+    required this.startChar,
+    required this.endChar,
+    required this.startMs,
+    required this.endMs,
+    this.emphasisSpan,
+  });
+
+  final int startChar;
+  final int endChar;
+  final double startMs;
+  final double endMs;
+  final ({int visStart, int visEnd})? emphasisSpan;
+
+  double get durationMs => endMs - startMs;
+}
+
+/// 原始音节 token 时间轴：专供逐字擦除进度 (_sungCharsAt) 保持音节级精度
+class _TokenTiming {
+  const _TokenTiming({
+    required this.charLength,
+    required this.startMs,
+    required this.endMs,
+  });
+
+  final int charLength;
+  final double startMs;
+  final double endMs;
+
+  double get durationMs => endMs - startMs;
+}
+
+class _WordGeometry {
+  const _WordGeometry({
     required this.startCharIndex,
     required this.endCharIndex,
-    required this.charLength,
     required this.startMs,
     required this.endMs,
     required this.boxes,
     required this.charBoxes,
-    required this.dampedEmphasis,
   });
 
-  final int tokenIndex;
   final int startCharIndex;
   final int endCharIndex;
-  final int charLength;
   final double startMs;
   final double endMs;
   final List<Rect> boxes;
 
-  // 长音节按字拆出的几何；空表示该 token 不参与强调动画
+  // 长音节按字拆出的几何；空表示该词不参与强调动画
   final List<_CharGeometry> charBoxes;
-
-  // CJK 用更克制的缩放幅度
-  final bool dampedEmphasis;
 
   double get durationMs => endMs - startMs;
 }
@@ -148,19 +426,11 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
   static const double _kFloatDistanceMax = 3.3;
 
   // 长音节强调
-  static const double _kEmphasisMinTokenMs = 1000.0;
-
-  // 非 CJK 词的最大字数
-  static const int _kEmphasisMaxWordChars = 7;
-
-  // 错峰：整个词分摊 du / 2.5 的起步偏移
+  // 错峰：整个词分摊 du / 1.8 的起步偏移
   static const double _kEmphasisStaggerSpan = 1.8;
 
   // 峰值时的形变量（相对字号 / 相对时长）
   static const double _kEmphasisScaleAmount = 0.1;
-
-  // CJK 只保留最后一个字，且缩放减半，整体更克制
-  static const double _kCjkScaleAmount = 0.05;
   static const double _kEmphasisPushEm = 0.045;
   static const double _kEmphasisLiftEm = 0.025;
 
@@ -182,7 +452,8 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
 
   TextPainter? _measurer;
   String _layoutKey = '';
-  List<_TokenGeometry> _geometries = const <_TokenGeometry>[];
+  List<_TokenTiming> _tokenTimings = const <_TokenTiming>[];
+  List<_WordGeometry> _geometries = const <_WordGeometry>[];
 
   // 字形下伸（g/y 等）的墨迹会略微超出行盒，按行盒裁剪会被切掉
   List<Rect> _rowClipRects = const <Rect>[];
@@ -191,8 +462,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
   // 逐字光晕段落，随几何一起重建/释放
   final List<TextPainter> _glowPainters = <TextPainter>[];
 
-  String get _fullText =>
-      widget.tokens.map((LyricToken token) => token.text).join();
+  String get _fullText => KaraokeLineText.displayTextOf(widget.tokens);
 
   double get _fadeWidth => (widget.baseStyle.fontSize ?? 16.0) * _kFadeRatio;
 
@@ -223,9 +493,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     style.height,
     style.textBaseline,
     style.leadingDistribution,
-    style.fontVariations == null
-        ? null
-        : Object.hashAll(style.fontVariations!),
+    style.fontVariations == null ? null : Object.hashAll(style.fontVariations!),
     style.fontFeatures == null ? null : Object.hashAll(style.fontFeatures!),
   );
 
@@ -282,11 +550,12 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     required TextWidthBasis textWidthBasis,
     required double fontSize,
   }) {
+    final String fullText = _fullText;
     final String widthKey = maxWidth.isFinite
         ? maxWidth.toStringAsFixed(2)
         : 'inf';
     final String key =
-        '${_fullText.hashCode}|$widthKey|${_styleLayoutHash(style)}'
+        '${fullText.hashCode}|$widthKey|${_styleLayoutHash(style)}'
         '|${widget.textAlign.name}'
         '|${textScaler.hashCode}|${textDirection.name}'
         '|${locale?.toLanguageTag() ?? ''}'
@@ -298,7 +567,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     _measurer?.dispose();
     _disposeGlowPainters();
     final TextPainter painter = TextPainter(
-      text: TextSpan(text: _fullText, style: style),
+      text: TextSpan(text: fullText, style: style),
       textDirection: textDirection,
       textAlign: widget.textAlign,
       textScaler: textScaler,
@@ -317,25 +586,10 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     _rowClipRects = clipRows;
 
     final List<LyricToken> tokens = widget.tokens;
-
-    // 纯 CJK 歌词只在整行最后一个 CJK 字上做强调，其余直接跳过
-    int lastCjkToken = -1;
-    for (int i = tokens.length - 1; i >= 0; i--) {
-      if (_isPureCjk(tokens[i].text)) {
-        lastCjkToken = i;
-        break;
-      }
-    }
-
-    final List<_TokenGeometry> geometries = <_TokenGeometry>[];
-    int charCursor = 0;
+    // 1. 保留原始音节时间轴，确保水平擦除进度保持音节级精准度
+    final List<_TokenTiming> tokenTimings = <_TokenTiming>[];
     for (int i = 0; i < tokens.length; i++) {
       final LyricToken token = tokens[i];
-      final int len = token.text.length;
-      final int startChar = charCursor;
-      final int endChar = charCursor + len;
-      charCursor = endChar;
-
       final double start = token.start.inMicroseconds / 1000.0;
       double end = token.end.inMicroseconds / 1000.0;
       if (end <= start) {
@@ -344,26 +598,38 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
             : null;
         end = (nextStart != null && nextStart > start) ? nextStart : start;
       }
+      tokenTimings.add(
+        _TokenTiming(
+          charLength: KaraokeLineText._stripPauseChars(token.text).length,
+          startMs: start,
+          endMs: end,
+        ),
+      );
+    }
+    _tokenTimings = tokenTimings;
 
-      final List<Rect> fullRowBoxes = len > 0
-          ? _clipBoxesForRange(painter, startChar, endChar, rows, clipRows)
-          : const <Rect>[];
+    // 2. 按空格分词聚合后的单词单元构建上浮与长音节强调几何
+    final List<KaraokeWordUnit> wordUnits = KaraokeLineText.buildWordUnits(
+      tokens,
+    );
+    final List<_WordGeometry> geometries = <_WordGeometry>[];
+    for (final KaraokeWordUnit unit in wordUnits) {
+      final List<Rect> fullRowBoxes = _clipBoxesForRange(
+        painter,
+        unit.startChar,
+        unit.endChar,
+        rows,
+        clipRows,
+      );
 
-      // 纯 CJK 只在最后一个字强调；其它语言要求是"短词"（≤7 字）的长音节
-      final bool isCjk = _isPureCjk(token.text);
-      final bool emphasize =
-          (end - start) >= _kEmphasisMinTokenMs &&
-          len > 0 &&
-          (!isCjk || i == lastCjkToken) &&
-          (isCjk || token.text.trim().length <= _kEmphasisMaxWordChars);
-
+      final ({int visStart, int visEnd})? emphasisSpan = unit.emphasisSpan;
       // 长音节：逐字拆几何，供强调动画单独缩放/位移
-      final List<_CharGeometry> charBoxes = emphasize
+      final List<_CharGeometry> charBoxes = emphasisSpan != null
           ? _buildCharBoxes(
               painter,
-              startChar,
-              endChar,
-              token.text,
+              emphasisSpan.visStart,
+              emphasisSpan.visEnd,
+              fullText.substring(emphasisSpan.visStart, emphasisSpan.visEnd),
               rows,
               clipRows,
             )
@@ -383,54 +649,28 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
       }
 
       geometries.add(
-        _TokenGeometry(
-          tokenIndex: i,
-          startCharIndex: startChar,
-          endCharIndex: endChar,
-          charLength: len,
-          startMs: start,
-          endMs: end,
+        _WordGeometry(
+          startCharIndex: unit.startChar,
+          endCharIndex: unit.endChar,
+          startMs: unit.startMs,
+          endMs: unit.endMs,
           boxes: fullRowBoxes,
           charBoxes: charBoxes,
-          dampedEmphasis: isCjk,
         ),
       );
     }
     _geometries = geometries;
   }
 
-  // 纯 CJK 歌词通常一个字一个 token
-  // 单字做强调不好看，所以只保留整行最后一个字且幅度更低
-  static bool _isPureCjk(String text) {
-    final String trimmed = text.trim();
-    if (trimmed.isEmpty) return false;
-    for (final int rune in trimmed.runes) {
-      if (!_isCjkRune(rune)) return false;
-    }
-    return true;
-  }
-
-  static bool _isCjkRune(int rune) {
-    return (rune >= 0x3040 && rune <= 0x30FF) || // 平假名 / 片假名
-        (rune >= 0x31F0 && rune <= 0x31FF) || // 片假名扩展
-        (rune >= 0x3400 && rune <= 0x4DBF) || // 汉字扩展 A
-        (rune >= 0x4E00 && rune <= 0x9FFF) || // 汉字基本区
-        (rune >= 0xF900 && rune <= 0xFAFF) || // 兼容汉字
-        (rune >= 0xFF66 && rune <= 0xFF9F) || // 半角片假名
-        (rune >= 0x1100 && rune <= 0x11FF) || // 韩文字母
-        (rune >= 0xAC00 && rune <= 0xD7AF) || // 韩文音节
-        (rune >= 0x20000 && rune <= 0x2FA1F); // 汉字扩展 B 及以后
-  }
-
-  // 当前时间"已唱完多少个字符"
+  // 当前时间"已唱完多少个字符"（保持音节级进度，不因按词上浮损失精校节奏）
   double _sungCharsAt(double timeMs) {
     double chars = 0.0;
-    for (final _TokenGeometry geometry in _geometries) {
-      final double duration = geometry.durationMs;
+    for (final _TokenTiming timing in _tokenTimings) {
+      final double duration = timing.durationMs;
       final double progress = duration <= 0
-          ? (timeMs >= geometry.startMs ? 1.0 : 0.0)
-          : ((timeMs - geometry.startMs) / duration).clamp(0.0, 1.0);
-      chars += geometry.charLength * progress;
+          ? (timeMs >= timing.startMs ? 1.0 : 0.0)
+          : ((timeMs - timing.startMs) / duration).clamp(0.0, 1.0);
+      chars += timing.charLength * progress;
       if (progress < 1.0) {
         break;
       }
@@ -510,7 +750,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     return boxes;
   }
 
-  // 把一个 token 拆成单字几何
+  // 把一个单词可见核心拆成单字几何（跳过聚合词内部可能夹带的 \u200B 停顿符）
   List<_CharGeometry> _buildCharBoxes(
     TextPainter painter,
     int startChar,
@@ -523,6 +763,12 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     int cursor = startChar;
     int index = 0;
     while (cursor < endChar) {
+      if (KaraokeLineText._isZeroWidthPause(
+        tokenText.codeUnitAt(cursor - startChar),
+      )) {
+        cursor += 1;
+        continue;
+      }
       int next = cursor + 1;
       List<Rect> boxes = _clipBoxesForRange(
         painter,
@@ -532,6 +778,11 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
         clipRows,
       );
       while (boxes.isEmpty && next < endChar) {
+        if (KaraokeLineText._isZeroWidthPause(
+          tokenText.codeUnitAt(next - startChar),
+        )) {
+          break;
+        }
         next += 1;
         boxes = _clipBoxesForRange(painter, cursor, next, rows, clipRows);
       }
@@ -747,9 +998,9 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     );
   }
 
-  // 计算单个音节当前时刻的上浮位移
+  // 计算单个运动单元当前时刻的上浮位移
   double _calculateTokenFloatY({
-    required _TokenGeometry geometry,
+    required _WordGeometry geometry,
     required double timeMs,
     required double maxFloatDistance,
     required double highlightFactor,
@@ -1046,7 +1297,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                 final List<Widget> floatingWidgets = <Widget>[];
                 final List<_GlowFrame> glowFrames = <_GlowFrame>[];
                 final LyricGlowStyle? glow = _glow;
-                for (final _TokenGeometry geom in _geometries) {
+                for (final _WordGeometry geom in _geometries) {
                   if (geom.boxes.isEmpty) continue;
 
                   final double startMs = geom.startMs;
@@ -1058,7 +1309,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                   // 强调参数：只影响单字变换，与逐字擦除 / 上浮互不干扰
                   final int charCount = geom.charBoxes.length;
                   final double emphasisDuMs = math.max(
-                    _kEmphasisMinTokenMs,
+                    KaraokeLineText._kEmphasisMinTokenMs,
                     durationMs,
                   );
                   double emphasisAmount = emphasisDuMs / 2000.0;
@@ -1093,9 +1344,6 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                       highlightFactor: highlightFactor,
                     );
                     final bool isWiping = timeMs < endMs;
-                    final double scaleAmount = geom.dampedEmphasis
-                        ? _kCjkScaleAmount
-                        : _kEmphasisScaleAmount;
 
                     for (final _CharGeometry char in geom.charBoxes) {
                       final double charStartMs =
@@ -1104,12 +1352,12 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                         (timeMs - charStartMs) / emphasisDuMs,
                       );
                       final double charScale =
-                          1.0 + wave * scaleAmount * emphasisAmount;
+                          1.0 + wave * _kEmphasisScaleAmount * emphasisAmount;
                       final double dxEm =
                           -wave *
                           _kEmphasisPushEm *
                           emphasisAmount *
-                          (charCount / 2.0 - char.charIndex);
+                          ((charCount - 1) / 2.0 - char.charIndex);
                       final double dyEm =
                           -wave * _kEmphasisLiftEm * emphasisAmount;
                       final Offset charOffset = Offset(

@@ -92,8 +92,8 @@ void main() async {
     }
 
     if (Platform.isLinux) {
-      // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后简化
-
+      // 平铺/最大化/全屏窗口尺寸由合成器接管（如 niri），仅浮动窗口在尺寸不一致时设置 contentSize，
+      // 避免无意义的额外 resize（此前也会增大触发 Wayland 死锁 #196663 的概率）
       if (!linuxState.isFitted) {
         final currentContentSize = window.contentSize.toSize();
         if (!WindowStateManager.sizeMatches(currentContentSize, initialSize)) {
@@ -132,10 +132,10 @@ void main() async {
     window.addListener(windowState.onWindowEvent);
 
     if (Platform.isLinux) {
-      // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后可评估简化。
       // cnativeapi 0.6.2 在 Linux CSD 隐藏标题栏后会延迟决策 shadow gutter（约 300ms），
-      // 仅对浮动窗口在稳定后做一次温和校验；平铺态（niri 等）直接跳过，避免高频
-      // resize 触发 Flutter 3.50 Wayland size-allocate 死锁
+      // 可能导致浮动窗口内容区尺寸偏移，因此首帧后对浮动窗口温和校验 1 次；
+      // 平铺态（niri 等）直接跳过。此逻辑用于兜底 cnativeapi 行为，需长期保留
+      // （Flutter 3.50.2+ 已合入 #197353 缓解 Wayland subsurface 死锁，#196663 仍待上游结案）
       WidgetsBinding.instance.addPostFrameCallback((_) {
         windowState.startLinuxStartupRestore(initialSize);
       });
@@ -207,8 +207,9 @@ class _MyAppState extends State<MyApp> {
   final List<MenuItem> _trayMenuItems = <MenuItem>[];
   bool _traySetup = false;
 
-  // TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
-  // Linux/Wayland 托盘恢复黑屏临时绕过（Flutter 3.50 #197519 / #196863）
+  // TODO: 临时方案，等 Flutter 稳定版包含 PR #197829 后移除（3.50.3 尚未合入）
+  // Linux/Wayland 托盘恢复黑屏临时绕过（#197519 / #196863；原 PR #196862 已关闭并被
+  // https://github.com/flutter/flutter/pull/197829 替代，目前仅进入 master/beta）
   Timer? _linuxShowNudgeTimer;
   Timer? _linuxShowRestoreTimer;
   Timer? _linuxShowSettleTimer;
@@ -576,11 +577,14 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
-  // TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
-  // Flutter 3.50 在 Linux Wayland 下隐藏窗口会销毁顶层 wl_surface，同尺寸重新 show() 时
+  // TODO: 临时方案，等 Flutter 稳定版包含 PR #197829 后移除（3.50.3 尚未合入）
+  // 上游进展：原 PR #196862 未合并关闭，官方改用 https://github.com/flutter/flutter/pull/197829
+  // 修复 #197519 / #196863，目前仅在 master/beta，需待 cherry-pick 到 3.50.x 或升级 3.51+ 后移除。
+  //
+  // 根因：Flutter 3.50 在 Linux Wayland 下隐藏窗口会销毁顶层 wl_surface，同尺寸重新 show() 时
   // FlViewRendererSubsurface 在 map 阶段拿不到新 surface 且不会触发 size-allocate，
-  // 导致黑屏；这里不再 resize 顶层 GtkWindow（niri 等平铺合成器与最大化窗口会忽略顶层 resize）
-  // 改为在 GTK 侧临时给子控件 FlView 设置 1px margin 再还原，稳定触发 FlView 的 size-allocate
+  // 导致黑屏；这里不再 resize 顶层 GtkWindow（niri 等平铺合成器与最大化窗口会忽略顶层 resize），
+  // 改为在 GTK 侧临时给子控件 FlView 设置 1px margin 再还原，稳定触发 FlView 的 size-allocate。
   void _scheduleLinuxSurfaceRefresh(Window window) {
     _cancelLinuxShowNudge();
     final generation = _linuxShowNudgeGeneration;
@@ -641,7 +645,7 @@ class _MyAppState extends State<MyApp> {
         _linuxViewMarginNudgeActive = true;
 
         // 留出间隔等待重建后的首帧 subsurface 提交完成，再还原 1px margin，
-        // 降低短间隔连续两次 size-allocate 触发 Flutter 3.50 Wayland 死锁（#196663）的概率
+        // 避免短间隔连续两次 size-allocate 引发 Wayland subsurface 同步竞争（#196663）
         _linuxShowRestoreTimer = Timer(
           const Duration(milliseconds: 160),
           () async {
@@ -733,7 +737,7 @@ class WindowStateManager {
 
   static const double _minWindowWidth = 480;
   static const double _minWindowHeight = 600;
-  // TODO: 临时方案，等上游合并修复 PR（flutter/flutter#196663）后可评估简化
+  // Linux 启动期浮动窗口尺寸校验延迟（兜底 cnativeapi CSD shadow gutter 延迟决策，需长期保留）
   static const Duration _linuxRestoreCheckDelay = Duration(milliseconds: 450);
   static const Duration _linuxRestoreSettleDelay = Duration(milliseconds: 400);
 
@@ -766,7 +770,7 @@ class WindowStateManager {
   bool _viewSizePersistenceEnabled = false;
   bool _viewSizePersistenceSuppressed = false;
 
-  // Linux 启动期恢复守护状态（临时方案，等上游合并修复 PR）
+  // Linux 启动期浮动窗口尺寸恢复守护状态（仅对浮动窗口温和校验 1 次，兜底 cnativeapi CSD 延迟）
   bool _linuxStartupRestoreActive = false;
   int _linuxStartupRestoreGeneration = 0;
   Timer? _linuxRestoreTimer;

@@ -7,6 +7,33 @@ class LyricConverter {
   // 罗马音与原文行按时间戳匹配时允许的最大偏差
   static const int _romajiToleranceMs = 100;
 
+  // 提取歌词创作者与歌词作者元信息（主要用于 TTML 尾部展示）
+  static LyricCredits extractCredits(ParsedLyrics parsed) {
+    final songwriters = <String>[];
+    for (final raw in parsed.songwriters) {
+      final name = raw.trim();
+      if (name.isNotEmpty && !songwriters.contains(name)) {
+        songwriters.add(name);
+      }
+    }
+
+    final lyricAuthors = <String>[];
+    for (final raw in parsed.lyricAuthors) {
+      final name = raw.trim();
+      if (name.isNotEmpty && !lyricAuthors.contains(name)) {
+        lyricAuthors.add(name);
+      }
+    }
+
+    if (songwriters.isEmpty && lyricAuthors.isEmpty) {
+      return const LyricCredits();
+    }
+    return LyricCredits(
+      songwriters: List<String>.unmodifiable(songwriters),
+      lyricAuthors: List<String>.unmodifiable(lyricAuthors),
+    );
+  }
+
   static List<LyricLine> convert(
     ParsedLyrics parsed, {
     List<String>? preferredLanguages,
@@ -382,7 +409,8 @@ class LyricConverter {
         if (word.endMs < nextWord.startMs) {
           tokens.add(
             LyricToken(
-              text: '\u200B', // 零宽字符，不可见但让 UI 知道有停顿
+              // 空文本停顿占位（不使用 \u200B，避免 Unicode 断行规范在拆音节词内部折行）
+              text: '',
               start: Duration(milliseconds: word.endMs),
               end: Duration(milliseconds: nextWord.startMs),
             ),

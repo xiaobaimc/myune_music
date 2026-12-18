@@ -1,15 +1,19 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:myune_music/lyrics/lyric_info_filter.dart';
 import 'package:myune_music/lyrics/lyrics_handler.dart';
 import 'package:myune_music/lyrics/parser/lyric_converter.dart';
 import 'package:myune_music/lyrics/parser/ttml_parser.dart';
+import 'package:myune_music/page/playlist/playlist_models.dart';
 import 'package:myune_music/page/setting/settings_provider.dart';
 import 'package:myune_music/services/notification_service.dart';
+import 'package:myune_music/widgets/lyrics_widget.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -481,6 +485,266 @@ void main() {
       handler.updateLyricLine(const Duration(milliseconds: 6800));
       expect(handler.currentLyricLineIndex, 2);
       expect(handler.activeLyricLineIndices, {2, 3});
+    });
+  });
+
+  group('TTML 创作者与歌词作者元信息解析与展示', () {
+    test('解析 iTunesMetadata songwriters 与 AMLL 歌词作者用户名并去重', () {
+      const xml = '''
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    xmlns:amll="http://www.example.com/ns/amll"
+    itunes:timing="Line">
+  <head>
+    <metadata>
+      <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+        <songwriters>
+          <songwriter>Brendon Urie</songwriter>
+          <songwriter>Joel Little</songwriter>
+          <songwriter>Taylor Swift</songwriter>
+          <songwriter>Brendon Urie</songwriter>
+          <songwriter>   </songwriter>
+        </songwriters>
+      </iTunesMetadata>
+      <amll:meta key="ttmlAuthorGithub" value="42886855"/>
+      <amll:meta key="ttmlAuthorGithub" value="250306205"/>
+      <amll:meta key="ttmlAuthorGithubLogin" value="ArSrNa"/>
+      <amll:meta key="ttmlAuthorGithubLogin" value="kid141252010"/>
+      <amll:meta key="ttmlAuthorGithubLogin" value="ArSrNa"/>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.000">Me-e-e</p>
+    </div>
+  </body>
+</tt>
+''';
+      final parsed = parser.parse(xml);
+      expect(parsed.songwriters, [
+        'Brendon Urie',
+        'Joel Little',
+        'Taylor Swift',
+      ]);
+      expect(parsed.lyricAuthors, ['ArSrNa', 'kid141252010']);
+      expect(
+        parsed.tags['songwriters'],
+        'Brendon Urie / Joel Little / Taylor Swift',
+      );
+
+      final credits = LyricConverter.extractCredits(parsed);
+      expect(credits.isNotEmpty, isTrue);
+      expect(credits.songwriters, [
+        'Brendon Urie',
+        'Joel Little',
+        'Taylor Swift',
+      ]);
+      expect(credits.lyricAuthors, ['ArSrNa', 'kid141252010']);
+    });
+
+    test('仅存在 ttmlAuthorGithub 数字 ID 时回退为 GitHub #ID', () {
+      const xml = '''
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:amll="http://www.example.com/ns/amll">
+  <head>
+    <metadata>
+      <amll:meta key="ttmlAuthorGithub" value="123456"/>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.000">Sample</p>
+    </div>
+  </body>
+</tt>
+''';
+      final parsed = parser.parse(xml);
+      expect(parsed.songwriters, isEmpty);
+      expect(parsed.lyricAuthors, ['GitHub #123456']);
+    });
+
+    test('LyricsHandler 正确加载、保留与清理 TTML 创作者信息', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('ttml_credits');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      const ttmlWithCredits = '''
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    xmlns:amll="http://www.example.com/ns/amll">
+  <head>
+    <metadata>
+      <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+        <songwriters>
+          <songwriter>Skot Suyama</songwriter>
+          <songwriter>黄婷</songwriter>
+        </songwriters>
+      </iTunesMetadata>
+      <amll:meta key="ttmlAuthorGithubLogin" value="ArSrNa"/>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:04.000">偶尔我会怀疑</p>
+    </div>
+  </body>
+</tt>
+''';
+      final ttmlSong = p.join(tempDir.path, 'track1.mp3');
+      await File(
+        p.join(tempDir.path, 'track1.ttml'),
+      ).writeAsString(ttmlWithCredits);
+
+      final lrcSong = p.join(tempDir.path, 'track2.mp3');
+      await File(
+        p.join(tempDir.path, 'track2.lrc'),
+      ).writeAsString('[00:01.00]普通 LRC 歌词\n');
+
+      final settings = SettingsProvider();
+      await settings.initializationFuture;
+      settings.setLyricSourceOrder(['ttml', 'lrc']);
+
+      final handler = LyricsHandler(
+        settingsProvider: settings,
+        notificationService: NotificationService(),
+        notifyListeners: () {},
+        getCurrentSong: () => null,
+      );
+      addTearDown(handler.dispose);
+
+      await handler.loadLyricsForSong(ttmlSong);
+      // 默认开启过滤歌词元信息行时，不展示尾部创作者与歌词作者信息
+      expect(settings.hideLyricInfoLines, isTrue);
+      expect(handler.currentLyricsCredits.isEmpty, isTrue);
+
+      // 关闭过滤歌词元信息行后，立即恢复展示 TTML 尾部创作者信息
+      settings.setHideLyricInfoLines(false);
+      expect(handler.currentLyricsCredits.songwriters, ['Skot Suyama', '黄婷']);
+      expect(handler.currentLyricsCredits.lyricAuthors, ['ArSrNa']);
+
+      // 再次开启过滤后立即隐藏
+      settings.setHideLyricInfoLines(true);
+      expect(handler.currentLyricsCredits.isEmpty, isTrue);
+
+      // 关闭过滤并切到不含创作者信息的普通 LRC 歌曲时清空
+      settings.setHideLyricInfoLines(false);
+      expect(handler.currentLyricsCredits.isNotEmpty, isTrue);
+      await handler.loadLyricsForSong(lrcSong);
+      expect(handler.currentLyricsCredits.isEmpty, isTrue);
+
+      // 重新加载后再 clearLyrics 也清空
+      await handler.loadLyricsForSong(ttmlSong);
+      expect(handler.currentLyricsCredits.isNotEmpty, isTrue);
+      handler.clearLyrics();
+      expect(handler.currentLyricsCredits.isEmpty, isTrue);
+    });
+
+    testWidgets('LyricsWidget 在标准列表模式下尾部渲染创作者与歌词作者且不可点击跳转', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'enableLyricElasticScroll': false,
+        'addLyricPadding': false,
+        'enableLyricBlur': false,
+      });
+      final settings = SettingsProvider();
+      await settings.initializationFuture;
+
+      int? tappedIndex;
+      final lyrics = [
+        LyricLine(
+          timestamp: const Duration(seconds: 1),
+          endTime: const Duration(seconds: 4),
+          texts: const ['Me-e-e', '我 我 我'],
+        ),
+      ];
+      const credits = LyricCredits(
+        songwriters: ['Brendon Urie', 'Joel Little', 'Taylor Swift'],
+        lyricAuthors: ['ArSrNa'],
+      );
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<SettingsProvider>.value(
+          value: settings,
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 400,
+                child: LyricsWidget(
+                  lyrics: lyrics,
+                  credits: credits,
+                  currentIndex: 0,
+                  activeIndices: const {0},
+                  maxLinesPerLyric: 2,
+                  onTapLine: (index) => tappedIndex = index,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      const songwriterLine = '创作者：Brendon Urie、Joel Little、Taylor Swift';
+      const authorLine = '歌词作者：ArSrNa';
+      expect(find.text(songwriterLine), findsOneWidget);
+      expect(find.text(authorLine), findsOneWidget);
+
+      await tester.tap(find.text(songwriterLine));
+      await tester.pump();
+      expect(tappedIndex, isNull);
+    });
+
+    testWidgets('LyricsWidget 在弹性滚动模式下尾部渲染创作者信息', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'enableLyricElasticScroll': true,
+        'addLyricPadding': false,
+        'enableLyricBlur': false,
+      });
+      final settings = SettingsProvider();
+      await settings.initializationFuture;
+
+      final lyrics = [
+        LyricLine(
+          timestamp: const Duration(seconds: 1),
+          endTime: const Duration(seconds: 4),
+          texts: const ['Me-e-e'],
+        ),
+      ];
+      const credits = LyricCredits(
+        songwriters: ['Brendon Urie', 'Joel Little', 'Taylor Swift'],
+      );
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<SettingsProvider>.value(
+          value: settings,
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 400,
+                child: LyricsWidget(
+                  lyrics: lyrics,
+                  credits: credits,
+                  currentIndex: 0,
+                  activeIndices: const {0},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('创作者：Brendon Urie、Joel Little、Taylor Swift'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('歌词作者：'), findsNothing);
     });
   });
 }

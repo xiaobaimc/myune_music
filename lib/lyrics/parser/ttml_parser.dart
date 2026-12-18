@@ -65,15 +65,32 @@ class TtmlParser {
 
     final agents = <String, _AgentInfo>{};
     final sidecars = <String, _LineSidecar>{};
+    final songwriters = <String>[];
+    final lyricAuthors = <String>[];
 
     final head = _firstChildByLocalName(root, 'head');
     if (head != null) {
-      _parseHead(head, tags: tags, agents: agents, sidecars: sidecars);
+      _parseHead(
+        head,
+        tags: tags,
+        agents: agents,
+        sidecars: sidecars,
+        songwriters: songwriters,
+        lyricAuthors: lyricAuthors,
+      );
     }
+
+    final frozenSongwriters = List<String>.unmodifiable(songwriters);
+    final frozenLyricAuthors = List<String>.unmodifiable(lyricAuthors);
 
     final body = _firstChildByLocalName(root, 'body');
     if (body == null) {
-      return ParsedLyrics(tags: tags, lines: const []);
+      return ParsedLyrics(
+        tags: tags,
+        lines: const [],
+        songwriters: frozenSongwriters,
+        lyricAuthors: frozenLyricAuthors,
+      );
     }
 
     final rawEntries = <_RawLineEntry>[];
@@ -87,7 +104,12 @@ class TtmlParser {
     );
 
     if (rawEntries.isEmpty) {
-      return ParsedLyrics(tags: tags, lines: const []);
+      return ParsedLyrics(
+        tags: tags,
+        lines: const [],
+        songwriters: frozenSongwriters,
+        lyricAuthors: frozenLyricAuthors,
+      );
     }
 
     // 分配对唱左右声部标记
@@ -107,7 +129,12 @@ class TtmlParser {
     // 清理相邻行的微小边界误差交叠，保留真实对唱重叠
     final cleanedLines = _trimMinorOverlaps(sortedLines);
 
-    return ParsedLyrics(tags: tags, lines: cleanedLines);
+    return ParsedLyrics(
+      tags: tags,
+      lines: cleanedLines,
+      songwriters: frozenSongwriters,
+      lyricAuthors: frozenLyricAuthors,
+    );
   }
 
   static int? parseTimeMs(String? raw) {
@@ -163,8 +190,12 @@ class TtmlParser {
     required Map<String, String> tags,
     required Map<String, _AgentInfo> agents,
     required Map<String, _LineSidecar> sidecars,
+    required List<String> songwriters,
+    required List<String> lyricAuthors,
   }) {
     final multiValues = <String, List<String>>{};
+    final authorLogins = <String>[];
+    final authorIds = <String>[];
 
     for (final element in head.descendants.whereType<XmlElement>()) {
       final local = element.name.local;
@@ -193,24 +224,54 @@ class TtmlParser {
           if (!list.contains(value)) {
             list.add(value);
           }
+          final lowerKey = key.toLowerCase();
+          if (lowerKey == 'ttmlauthorgithublogin') {
+            if (!authorLogins.contains(value)) {
+              authorLogins.add(value);
+            }
+          } else if (lowerKey == 'ttmlauthorgithub') {
+            if (!authorIds.contains(value)) {
+              authorIds.add(value);
+            }
+          }
         }
       } else if (local == 'iTunesMetadata') {
-        _parseItunesMetadata(element, sidecars);
+        _parseItunesMetadata(element, sidecars, songwriters);
       }
     }
 
     for (final entry in multiValues.entries) {
       tags[entry.key] = entry.value.join(' / ');
     }
+    if (songwriters.isNotEmpty) {
+      tags['songwriters'] = songwriters.join(' / ');
+    }
+    // 优先展示 GitHub 用户名；缺失用户名时退回 GitHub 数字 ID
+    if (authorLogins.isNotEmpty) {
+      lyricAuthors.addAll(authorLogins);
+    } else if (authorIds.isNotEmpty) {
+      for (final id in authorIds) {
+        lyricAuthors.add('GitHub #$id');
+      }
+    }
   }
 
   void _parseItunesMetadata(
     XmlElement metaRoot,
     Map<String, _LineSidecar> sidecars,
+    List<String> songwriters,
   ) {
     for (final child in metaRoot.childElements) {
       final section = child.name.local;
-      if (section == 'translations') {
+      if (section == 'songwriters') {
+        for (final writerEl in child.childElements) {
+          if (writerEl.name.local != 'songwriter') continue;
+          final name = _normalizeInlineWhitespace(writerEl.innerText).trim();
+          if (name.isNotEmpty && !songwriters.contains(name)) {
+            songwriters.add(name);
+          }
+        }
+      } else if (section == 'translations') {
         for (final transEl in child.childElements) {
           if (transEl.name.local != 'translation') continue;
           final lang = _getAttr(

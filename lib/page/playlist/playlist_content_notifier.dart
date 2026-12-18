@@ -245,6 +245,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
   // --- 歌词相关 --
   late final LyricsHandler _lyricsHandler;
   List<LyricLine> get currentLyrics => _lyricsHandler.currentLyrics;
+  LyricCredits get currentLyricsCredits => _lyricsHandler.currentLyricsCredits;
   int get currentLyricLineIndex => _lyricsHandler.currentLyricLineIndex;
   Set<int> get activeLyricLineIndices => _lyricsHandler.activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricsHandler.lyricLineIndexStream;

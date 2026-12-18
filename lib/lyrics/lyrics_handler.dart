@@ -46,6 +46,8 @@ class LyricsHandler {
 
   List<LyricLine> _rawLyrics = [];
   List<LyricLine> _currentLyrics = [];
+  LyricCredits _rawLyricsCredits = const LyricCredits();
+  LyricCredits _currentLyricsCredits = const LyricCredits();
   int _currentLyricLineIndex = -1;
   Set<int> _playingLyricLineIndices = const <int>{};
   Set<int> _activeLyricLineIndices = const <int>{};
@@ -77,6 +79,7 @@ class LyricsHandler {
   }
 
   List<LyricLine> get currentLyrics => _currentLyrics;
+  LyricCredits get currentLyricsCredits => _currentLyricsCredits;
   int get currentLyricLineIndex => _currentLyricLineIndex;
   Set<int> get activeLyricLineIndices => _activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricLineIndexController.stream;
@@ -98,11 +101,19 @@ class LyricsHandler {
 
     _releaseLockedLyricLine();
     _currentLyrics = _processRawLyrics(_rawLyrics);
+    _currentLyricsCredits = _resolveVisibleCredits();
     _currentLyricLineIndex = -1;
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
     _notifyListeners();
     updateLyricLine(_lastKnownPosition);
+  }
+
+  LyricCredits _resolveVisibleCredits() {
+    if (_currentLyrics.isEmpty || _settingsProvider.hideLyricInfoLines) {
+      return const LyricCredits();
+    }
+    return _rawLyricsCredits;
   }
 
   List<LyricLine> _processRawLyrics(List<LyricLine> rawLines) {
@@ -121,10 +132,15 @@ class LyricsHandler {
     return _processInterludes(lines);
   }
 
-  void _applyLoadedRawLyrics(List<LyricLine> rawLines) {
+  void _applyLoadedRawLyrics(
+    List<LyricLine> rawLines, {
+    LyricCredits credits = const LyricCredits(),
+  }) {
     if (rawLines.isEmpty) return;
     _rawLyrics = rawLines;
+    _rawLyricsCredits = credits;
     _currentLyrics = _processRawLyrics(rawLines);
+    _currentLyricsCredits = _resolveVisibleCredits();
     if (_currentLyrics.isNotEmpty) {
       _notifyListeners();
     }
@@ -134,6 +150,8 @@ class LyricsHandler {
     _releaseLockedLyricLine();
     _rawLyrics = [];
     _currentLyrics = [];
+    _rawLyricsCredits = const LyricCredits();
+    _currentLyricsCredits = const LyricCredits();
     _currentLyricLineIndex = -1;
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
@@ -186,6 +204,8 @@ class LyricsHandler {
     _releaseLockedLyricLine();
     _rawLyrics = [];
     _currentLyrics = []; // 清空之前的歌词
+    _rawLyricsCredits = const LyricCredits();
+    _currentLyricsCredits = const LyricCredits();
     _currentLyricLineIndex = -1; // 重置歌词行索引
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
@@ -242,6 +262,8 @@ class LyricsHandler {
 
     // 所有来源都没有歌词
     _currentLyrics = [];
+    _rawLyricsCredits = const LyricCredits();
+    _currentLyricsCredits = const LyricCredits();
     _notifyListeners();
   }
 
@@ -275,9 +297,9 @@ class LyricsHandler {
 
     try {
       final bytes = await lyricFile.readAsBytes();
-      final lyrics = _parseExternalLyric(bytes, source);
-      if (lyrics != null && lyrics.isNotEmpty) {
-        _applyLoadedRawLyrics(lyrics);
+      final parsed = _parseExternalLyric(bytes, source);
+      if (parsed != null && parsed.lines.isNotEmpty) {
+        _applyLoadedRawLyrics(parsed.lines, credits: parsed.credits);
       }
     } catch (e) {
       // 读取或解析失败时静默跳过，交给下一个来源
@@ -286,22 +308,28 @@ class LyricsHandler {
 
   // 解析外置歌词文件内容
   // 加密形态先做常数级的特征检测，命中才调用解密器，避免明文文件白跑一次解密
-  List<LyricLine>? _parseExternalLyric(Uint8List bytes, LyricSource source) {
+  ({List<LyricLine> lines, LyricCredits credits})? _parseExternalLyric(
+    Uint8List bytes,
+    LyricSource source,
+  ) {
     final text = _decodeUtf8(bytes);
 
     switch (source) {
       case LyricSource.externalLrc:
         if (text == null) return null;
-        return _parseLrcContent(text.split(RegExp(r'\r?\n')));
+        return (
+          lines: _parseLrcContent(text.split(RegExp(r'\r?\n'))),
+          credits: const LyricCredits(),
+        );
 
       case LyricSource.externalKrc:
         // 明文 KRC 直接解析；加密 KRC（Base64 文本或带 krc1 魔数的二进制）才解密
         if (text != null && !LyricEncryptionDetector.isEncryptedKrc(text)) {
-          return _toLyricLines(_krcParser.parse(text));
+          return _toLyricResult(_krcParser.parse(text));
         }
         final decryptedKrc = KrcDecryptor.decryptBytes(bytes);
         if (decryptedKrc == null) return null;
-        return _toLyricLines(_krcParser.parse(decryptedKrc));
+        return _toLyricResult(_krcParser.parse(decryptedKrc));
 
       case LyricSource.externalQrc:
         // 明文直接解析；加密 QRC 可能是十六进制文本，也可能是二进制密文
@@ -314,27 +342,34 @@ class LyricsHandler {
               : text;
         }
         if (qrcContent == null) return null;
-        return _toLyricLines(_qrcParser.parse(qrcContent));
+        return _toLyricResult(_qrcParser.parse(qrcContent));
 
       case LyricSource.externalYrc:
         if (text == null) return null;
         // 网易云 YRC 官方就是明文，这里只排除疑似加密/二进制的内容
         if (LyricEncryptionDetector.isEncryptedYrc(text)) return null;
-        return _toLyricLines(_yrcParser.parse(text));
+        return _toLyricResult(_yrcParser.parse(text));
 
       case LyricSource.externalTtml:
         if (text == null) return null;
-        return _toLyricLines(_ttmlParser.parse(text));
+        return _toLyricResult(_ttmlParser.parse(text));
 
       default:
         return null;
     }
   }
 
-  // 解析结果转成界面使用的原始歌词行（尚未过滤元信息与插入间奏）
-  List<LyricLine> _toLyricLines(ParsedLyrics parsed) {
-    if (parsed.lines.isEmpty) return <LyricLine>[];
-    return LyricConverter.convert(parsed);
+  // 解析结果转成界面使用的原始歌词行与创作者信息（尚未过滤元信息与插入间奏）
+  ({List<LyricLine> lines, LyricCredits credits}) _toLyricResult(
+    ParsedLyrics parsed,
+  ) {
+    if (parsed.lines.isEmpty) {
+      return (lines: <LyricLine>[], credits: const LyricCredits());
+    }
+    return (
+      lines: LyricConverter.convert(parsed),
+      credits: LyricConverter.extractCredits(parsed),
+    );
   }
 
   // 严格 UTF-8 解码，失败返回 null（调用方据此判断是否为二进制文件）
@@ -495,9 +530,11 @@ class LyricsHandler {
             final rawLines = LyricConverter.convert(result);
             if (rawLines.isNotEmpty) {
               _rawLyrics = rawLines;
+              _rawLyricsCredits = LyricConverter.extractCredits(result);
               final processed = _processRawLyrics(rawLines);
               if (processed.isNotEmpty) {
                 _currentLyrics = processed;
+                _currentLyricsCredits = _resolveVisibleCredits();
                 _notifyListeners();
                 return;
               }
@@ -512,6 +549,8 @@ class LyricsHandler {
     // 所有在线源均未获取到歌词
     if (_getCurrentSong()?.filePath == song.filePath) {
       _currentLyrics = [];
+      _rawLyricsCredits = const LyricCredits();
+      _currentLyricsCredits = const LyricCredits();
       _notifyListeners();
     }
   }
@@ -1122,8 +1161,8 @@ class LyricsHandler {
               // 有两个时间戳中间没有任何内容
               // 等价于[01:05.493]believer[01:06.380] [01:07.461]believer[01:08.285]
               // 本质上是为了让ui渲染完后第1个believer停顿一下再渲染下一个believer
-              // 但是由于ui是连续的，所以这里添加一个不可见的字符给ui来模拟停顿
-              text: '\u200B', // 不可见字符
+              // 用空文本占位保留时间区间（不用 \u200B，避免在拆音节单词内部触发非法换行）
+              text: '',
               start: pendingStart,
               end: time,
             ),

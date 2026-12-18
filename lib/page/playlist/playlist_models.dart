@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:uuid/uuid.dart';
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
@@ -250,6 +251,32 @@ class LyricToken {
   final Duration end;
 
   LyricToken({required this.text, required this.start, required this.end});
+}
+
+// 歌词尾部的创作者与贡献者元信息（如 TTML 的 songwriters 与 AMLL 歌词作者）
+class LyricCredits {
+  final List<String> songwriters;
+  final List<String> lyricAuthors;
+
+  const LyricCredits({
+    this.songwriters = const [],
+    this.lyricAuthors = const [],
+  });
+
+  bool get isEmpty => songwriters.isEmpty && lyricAuthors.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is LyricCredits &&
+        listEquals(other.songwriters, songwriters) &&
+        listEquals(other.lyricAuthors, lyricAuthors);
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(Object.hashAll(songwriters), Object.hashAll(lyricAuthors));
 }
 
 class SongDetails {

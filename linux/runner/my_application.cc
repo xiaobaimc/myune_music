@@ -12,7 +12,9 @@
 
 namespace {
 
-// （https://github.com/flutter/flutter/pull/196862 / #197519 / #196663）
+// 原生 GTK 窗口辅助通道：
+// - getWindowState / isWindowFitted：常规适配能力（检测平铺态与 Wayland 后端，需长期保留）
+// - setViewMarginNudge：Wayland 托盘恢复黑屏临时绕过（待 Flutter 稳定版包含 #197829 后移除）
 constexpr char kLinuxWindowChannelName[] = "myune_music/linux_window";
 
 constexpr int kFittedWindowStates =
@@ -57,7 +59,9 @@ static gboolean is_wayland_window(GtkWidget* window) {
 #endif
 }
 
-// TODO: 临时方案，等上游合并修复 PR（https://github.com/flutter/flutter/pull/196862）后移除
+// TODO: 临时方案，等 Flutter 稳定版包含 PR #197829 后移除（3.50.3 尚未合入）
+// 对应 issue #197519 / #196863；原 PR #196862 已关闭并被
+// https://github.com/flutter/flutter/pull/197829 替代（目前仅进入 master/beta）。
 static gboolean set_view_margin_nudge(GtkWidget* view, gboolean enabled) {
   if (!view || !GTK_IS_WIDGET(view)) {
     return FALSE;
