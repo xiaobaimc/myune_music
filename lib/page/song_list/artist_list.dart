@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 import '../../layout/navigation_notifier.dart';
 import '../../services/pinyin_cache.dart';
+import '../../services/notification_service.dart';
 import '../playlist/playlist_models.dart';
 import 'package:provider/provider.dart';
 import 'package:silky_scroll/silky_scroll.dart';
@@ -10,7 +12,9 @@ import '../playlist/playlist_content_widget.dart';
 import '../../widgets/song_cover.dart';
 import '../../widgets/single_line_lyrics.dart';
 import '../../widgets/hover_play_button.dart';
+import '../../widgets/library_sort_dialog.dart';
 import 'artist_detail_view.dart';
+import 'library_group_sort.dart';
 import '../setting/settings_provider.dart';
 import '../../widgets/custom_background_layer.dart';
 
@@ -36,7 +40,10 @@ class _ArtistListState extends State<ArtistList> {
   String _searchKeyword = '';
 
   List<String>? _cachedSortedArtists;
-  Map<String, List<dynamic>>? _lastArtistData;
+  Map<String, int> _cachedAlbumCounts = const {};
+  int _lastLibraryVersion = -1;
+  LibraryGroupSortOption? _lastSortOption;
+  List<String>? _lastArtistSeparators;
 
   void _closeArtistDetail() {
     final notifier = context.read<PlaylistContentNotifier>();
@@ -52,17 +59,71 @@ class _ArtistListState extends State<ArtistList> {
     }
   }
 
-  List<String> _getSortedArtists(Map<String, List<Song>> artists) {
-    if (!identical(artists, _lastArtistData)) {
-      _lastArtistData = artists;
-      final names = artists.keys.toList();
-      final cache = PinyinCache.instance;
-      names.sort(
-        (a, b) => cache.getFullPinyin(a).compareTo(cache.getFullPinyin(b)),
+  void _resetScrollToTop() {
+    _savedScrollOffset = 0.0;
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(0);
+    }
+  }
+
+  Future<void> _showSortDialog(BuildContext context) async {
+    final notifier = context.read<PlaylistContentNotifier>();
+    if (notifier.songsByArtist.isEmpty) {
+      context.read<NotificationService>().error('没有歌手可以排序');
+      return;
+    }
+
+    final result = await showDialog<LibraryGroupSortOption>(
+      context: context,
+      builder: (context) => LibrarySortDialog(
+        title: '排序歌手',
+        nameLabel: '按歌手名',
+        fields: artistGroupSortFields,
+        initialOption: notifier.artistListSort,
+      ),
+    );
+
+    if (result != null && mounted) {
+      await notifier.setArtistListSort(result);
+      _resetScrollToTop();
+    }
+  }
+
+  List<String> _getSortedArtists(
+    PlaylistContentNotifier notifier,
+    SettingsProvider settings,
+    Map<String, List<Song>> artists,
+  ) {
+    final version = notifier.libraryDataVersion;
+    final sortOption = notifier.artistListSort;
+    final separators = settings.artistSeparators;
+    if (_cachedSortedArtists == null ||
+        _lastLibraryVersion != version ||
+        _lastSortOption != sortOption ||
+        !listEquals(_lastArtistSeparators, separators)) {
+      _lastLibraryVersion = version;
+      _lastSortOption = sortOption;
+      _lastArtistSeparators = List<String>.of(separators);
+      _cachedAlbumCounts = LibraryGroupSorter.computeGroupAlbumCounts(artists);
+      _cachedSortedArtists = LibraryGroupSorter.sortGroups(
+        groups: artists,
+        option: sortOption,
+        modifiedMsLookup: notifier.getSongModifiedMs,
+        precomputedAlbumCounts: _cachedAlbumCounts,
       );
-      _cachedSortedArtists = names;
     }
     return _cachedSortedArtists!;
+  }
+
+  String _artistSubtitle(
+    LibraryGroupSortOption sortOption,
+    int albumCount,
+    int songCount,
+  ) {
+    if (sortOption.field == LibraryGroupSortField.albumCount) {
+      return '共 $albumCount 张专辑 · $songCount 首';
+    }
+    return '共 $songCount 首歌曲';
   }
 
   @override
@@ -180,6 +241,31 @@ class _ArtistListState extends State<ArtistList> {
                                     notifier.toggleHideSingleSongArtists(),
                               ),
                               IconButton(
+                                icon: Icon(
+                                  notifier.isArtistGridView
+                                      ? Icons.view_list_outlined
+                                      : Icons.grid_view_outlined,
+                                ),
+                                tooltip: notifier.isArtistGridView
+                                    ? '切换为列表视图'
+                                    : '切换为网格视图',
+                                onPressed: () {
+                                  notifier.toggleArtistViewMode();
+                                  _resetScrollToTop();
+                                },
+                              ),
+                              IconButton(
+                                icon: Icon(
+                                  Icons.sort,
+                                  color: notifier.artistListSort.isDefault
+                                      ? null
+                                      : Theme.of(context).colorScheme.primary,
+                                ),
+                                tooltip:
+                                    '排序歌手（当前：${notifier.artistListSort.summary(nameShortLabel: '歌手名')}）',
+                                onPressed: () => _showSortDialog(context),
+                              ),
+                              IconButton(
                                 icon: const Icon(Icons.search),
                                 tooltip: '搜索歌手',
                                 onPressed: () =>
@@ -199,7 +285,11 @@ class _ArtistListState extends State<ArtistList> {
                         builder: (context) {
                           final artists = notifier.songsByArtist;
                           // 使用缓存的排序结果
-                          var artistNames = _getSortedArtists(artists).toList();
+                          var artistNames = _getSortedArtists(
+                            notifier,
+                            settings,
+                            artists,
+                          ).toList();
 
                           // 应用搜索过滤逻辑（支持拼音搜索）
                           if (_searchKeyword.isNotEmpty) {
@@ -246,52 +336,197 @@ class _ArtistListState extends State<ArtistList> {
                             scrollSpeed: ScrollConfig.speed,
                             animationCurve: ScrollConfig.curve,
                             builder: (context, controller, physics, _) =>
-                                ListView.builder(
-                                  controller: controller,
-                                  physics: physics,
-                                  itemExtent: songTileExtentOf(context),
-                                  itemCount: artistNames.length,
-                                  itemBuilder: (context, index) {
-                                    final artistName = artistNames[index];
-                                    final songs = artists[artistName]!;
-                                    final representativeSong =
-                                        notifier.getArtistCoverSong(
-                                          artistName,
-                                          songs,
-                                        ) ??
-                                        songs.first;
-
-                                    return HoverPlayRegion(
-                                      builder: (context, hovered) => ListTile(
-                                        leading: _ArtistCoverAvatar(
-                                          filePath: representativeSong.filePath,
+                                notifier.isArtistGridView
+                                ? GridView.builder(
+                                    key: const ValueKey('artist_grid_view'),
+                                    controller: controller,
+                                    physics: physics,
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      0,
+                                      16,
+                                      8,
+                                    ),
+                                    gridDelegate:
+                                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                                          maxCrossAxisExtent: 200,
+                                          childAspectRatio: 0.8,
+                                          crossAxisSpacing: 16,
+                                          mainAxisSpacing: 16,
                                         ),
-                                        title: Text(artistName),
-                                        subtitle: Text('共 ${songs.length} 首歌曲'),
-                                        trailing: HoverPlayButton(
-                                          visible: hovered,
-                                          tooltip: '播放 $artistName 的歌曲',
-                                          onPressed: () => notifier
-                                              .playArtistGroup(artistName),
-                                        ),
-                                        onTap: () {
-                                          if (_scrollController.hasClients) {
-                                            _savedScrollOffset =
-                                                _scrollController.offset;
-                                          }
-                                          notifier.setActiveArtistView(
+                                    itemCount: artistNames.length,
+                                    itemBuilder: (context, index) {
+                                      final artistName = artistNames[index];
+                                      final songs = artists[artistName]!;
+                                      final representativeSong =
+                                          notifier.getArtistCoverSong(
                                             artistName,
-                                          );
-                                        },
-                                        shape: RoundedRectangleBorder(
+                                            songs,
+                                          ) ??
+                                          songs.first;
+                                      final albumCount =
+                                          _cachedAlbumCounts[artistName] ?? 0;
+
+                                      return HoverPlayRegion(
+                                        builder: (context, hovered) => InkWell(
+                                          onTap: () {
+                                            if (_scrollController.hasClients) {
+                                              _savedScrollOffset =
+                                                  _scrollController.offset;
+                                            }
+                                            notifier.setActiveArtistView(
+                                              artistName,
+                                            );
+                                          },
                                           borderRadius: BorderRadius.circular(
                                             12.0,
                                           ),
+                                          child: Card(
+                                            clipBehavior: Clip.antiAlias,
+                                            elevation:
+                                                CustomBackgroundSurfaces.cardElevationOverBackground(
+                                                  settings,
+                                                ),
+                                            color:
+                                                CustomBackgroundSurfaces.panelColor(
+                                                  settings,
+                                                  Theme.of(context)
+                                                      .colorScheme
+                                                      .surfaceContainerLow,
+                                                ),
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Expanded(
+                                                  child: Stack(
+                                                    fit: StackFit.expand,
+                                                    children: [
+                                                      _ArtistCoverTile(
+                                                        filePath:
+                                                            representativeSong
+                                                                .filePath,
+                                                      ),
+                                                      Positioned(
+                                                        right: 8,
+                                                        bottom: 8,
+                                                        child: HoverPlayButton(
+                                                          visible: hovered,
+                                                          tooltip:
+                                                              '播放 $artistName 的歌曲',
+                                                          onPressed: () =>
+                                                              notifier
+                                                                  .playArtistGroup(
+                                                                    artistName,
+                                                                  ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding: const EdgeInsets.all(
+                                                    8.0,
+                                                  ),
+                                                  child: Text(
+                                                    artistName,
+                                                    style: Theme.of(
+                                                      context,
+                                                    ).textTheme.titleMedium,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8.0,
+                                                      ),
+                                                  child: Text(
+                                                    _artistSubtitle(
+                                                      notifier.artistListSort,
+                                                      albumCount,
+                                                      songs.length,
+                                                    ),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: Theme.of(
+                                                      context,
+                                                    ).textTheme.bodySmall,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 8),
+                                              ],
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                    );
-                                  },
-                                ),
+                                      );
+                                    },
+                                  )
+                                : ListView.builder(
+                                    key: const ValueKey('artist_list_view'),
+                                    controller: controller,
+                                    physics: physics,
+                                    itemExtent: songTileExtentOf(context),
+                                    itemCount: artistNames.length,
+                                    itemBuilder: (context, index) {
+                                      final artistName = artistNames[index];
+                                      final songs = artists[artistName]!;
+                                      final representativeSong =
+                                          notifier.getArtistCoverSong(
+                                            artistName,
+                                            songs,
+                                          ) ??
+                                          songs.first;
+                                      final albumCount =
+                                          _cachedAlbumCounts[artistName] ?? 0;
+
+                                      return HoverPlayRegion(
+                                        builder: (context, hovered) => ListTile(
+                                          leading: _ArtistCoverAvatar(
+                                            filePath:
+                                                representativeSong.filePath,
+                                          ),
+                                          title: Text(
+                                            artistName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          subtitle: Text(
+                                            _artistSubtitle(
+                                              notifier.artistListSort,
+                                              albumCount,
+                                              songs.length,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          trailing: HoverPlayButton(
+                                            visible: hovered,
+                                            tooltip: '播放 $artistName 的歌曲',
+                                            onPressed: () => notifier
+                                                .playArtistGroup(artistName),
+                                          ),
+                                          onTap: () {
+                                            if (_scrollController.hasClients) {
+                                              _savedScrollOffset =
+                                                  _scrollController.offset;
+                                            }
+                                            notifier.setActiveArtistView(
+                                              artistName,
+                                            );
+                                          },
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              12.0,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
                           );
                         },
                       ),
@@ -300,6 +535,37 @@ class _ArtistListState extends State<ArtistList> {
                 ),
               ],
             ),
+    );
+  }
+}
+
+class _ArtistCoverTile extends StatelessWidget {
+  final String filePath;
+
+  const _ArtistCoverTile({required this.filePath});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      color: Theme.of(context).colorScheme.secondaryContainer,
+      child: SongCoverBuilder(
+        filePath: filePath,
+        builder: (context, cover) {
+          if (cover == null || cover.isEmpty) {
+            return const Icon(Icons.person, size: 50);
+          }
+          return Image.memory(
+            cacheWidth: 200,
+            cover,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (context, error, stackTrace) {
+              return const Icon(Icons.person, size: 50);
+            },
+          );
+        },
+      ),
     );
   }
 }

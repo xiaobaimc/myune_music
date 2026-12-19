@@ -4,11 +4,15 @@ import 'package:provider/provider.dart';
 import 'package:silky_scroll/silky_scroll.dart';
 import '../../theme/scroll_config.dart';
 import '../playlist/playlist_content_notifier.dart';
+import '../playlist/playlist_content_widget.dart';
 import '../../widgets/song_cover.dart';
 import '../../widgets/single_line_lyrics.dart';
 import '../../widgets/hover_play_button.dart';
+import '../../widgets/library_sort_dialog.dart';
 import 'album_detail_view.dart';
+import 'library_group_sort.dart';
 import '../../services/pinyin_cache.dart';
+import '../../services/notification_service.dart';
 import '../playlist/playlist_models.dart';
 import '../setting/settings_provider.dart';
 import '../../widgets/custom_background_layer.dart';
@@ -35,7 +39,10 @@ class _AlbumListState extends State<AlbumList> {
   String _searchKeyword = '';
 
   List<String>? _cachedSortedAlbums;
-  Map<String, List<dynamic>>? _lastAlbumData;
+  Map<String, int?> _cachedAlbumYears = const {};
+  int _lastLibraryVersion = -1;
+  LibraryGroupSortOption? _lastSortOption;
+  List<Song>? _lastYearScanSongs;
 
   void _closeAlbumDetail() {
     final notifier = context.read<PlaylistContentNotifier>();
@@ -51,17 +58,78 @@ class _AlbumListState extends State<AlbumList> {
     }
   }
 
-  List<String> _getSortedAlbums(Map<String, List<Song>> albums) {
-    if (!identical(albums, _lastAlbumData)) {
-      _lastAlbumData = albums;
-      final names = albums.keys.toList();
-      final cache = PinyinCache.instance;
-      names.sort(
-        (a, b) => cache.getFullPinyin(a).compareTo(cache.getFullPinyin(b)),
+  void _resetScrollToTop() {
+    _savedScrollOffset = 0.0;
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(0);
+    }
+  }
+
+  void _requestYearScan(PlaylistContentNotifier notifier) {
+    if (!notifier.allSongsLoaded || notifier.isScanningYearTags) {
+      return;
+    }
+    final songs = notifier.allSongs;
+    if (identical(songs, _lastYearScanSongs)) {
+      return;
+    }
+    _lastYearScanSongs = songs;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.read<PlaylistContentNotifier>().ensureYearTagsLoaded();
+    });
+  }
+
+  Future<void> _showSortDialog(BuildContext context) async {
+    final notifier = context.read<PlaylistContentNotifier>();
+    if (notifier.songsByAlbum.isEmpty) {
+      context.read<NotificationService>().error('没有专辑可以排序');
+      return;
+    }
+
+    final result = await showDialog<LibraryGroupSortOption>(
+      context: context,
+      builder: (context) => LibrarySortDialog(
+        title: '排序专辑',
+        nameLabel: '按专辑名',
+        fields: albumGroupSortFields,
+        initialOption: notifier.albumListSort,
+      ),
+    );
+
+    if (result != null && mounted) {
+      await notifier.setAlbumListSort(result);
+      _resetScrollToTop();
+    }
+  }
+
+  List<String> _getSortedAlbums(
+    PlaylistContentNotifier notifier,
+    Map<String, List<Song>> albums,
+  ) {
+    final version = notifier.libraryDataVersion;
+    final sortOption = notifier.albumListSort;
+    if (_cachedSortedAlbums == null ||
+        _lastLibraryVersion != version ||
+        _lastSortOption != sortOption) {
+      _lastLibraryVersion = version;
+      _lastSortOption = sortOption;
+      _cachedAlbumYears = LibraryGroupSorter.computeAlbumYears(albums);
+      _cachedSortedAlbums = LibraryGroupSorter.sortGroups(
+        groups: albums,
+        option: sortOption,
+        modifiedMsLookup: notifier.getSongModifiedMs,
+        precomputedAlbumYears: _cachedAlbumYears,
       );
-      _cachedSortedAlbums = names;
     }
     return _cachedSortedAlbums!;
+  }
+
+  String _albumSubtitle(int? year, int songCount) {
+    if (year != null) {
+      return '$year · 共 $songCount 首';
+    }
+    return '共 $songCount 首歌曲';
   }
 
   @override
@@ -89,6 +157,8 @@ class _AlbumListState extends State<AlbumList> {
     final settings = context.watch<SettingsProvider>();
     final showAlbumDetail =
         notifier.currentDetailViewContext == DetailViewContext.album;
+
+    _requestYearScan(notifier);
 
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 260),
@@ -179,6 +249,31 @@ class _AlbumListState extends State<AlbumList> {
                                     notifier.toggleHideSingleSongAlbums(),
                               ),
                               IconButton(
+                                icon: Icon(
+                                  notifier.isAlbumGridView
+                                      ? Icons.view_list_outlined
+                                      : Icons.grid_view_outlined,
+                                ),
+                                tooltip: notifier.isAlbumGridView
+                                    ? '切换为列表视图'
+                                    : '切换为网格视图',
+                                onPressed: () {
+                                  notifier.toggleAlbumViewMode();
+                                  _resetScrollToTop();
+                                },
+                              ),
+                              IconButton(
+                                icon: Icon(
+                                  Icons.sort,
+                                  color: notifier.albumListSort.isDefault
+                                      ? null
+                                      : Theme.of(context).colorScheme.primary,
+                                ),
+                                tooltip:
+                                    '排序专辑（当前：${notifier.albumListSort.summary(nameShortLabel: '专辑名')}）',
+                                onPressed: () => _showSortDialog(context),
+                              ),
+                              IconButton(
                                 icon: const Icon(Icons.search),
                                 tooltip: '搜索专辑',
                                 onPressed: () =>
@@ -188,6 +283,38 @@ class _AlbumListState extends State<AlbumList> {
                           ),
                   ),
                 ),
+                if (notifier.isScanningYearTags)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                    child: Row(
+                      children: [
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            notifier.yearScanTotal > 0
+                                ? '正在读取专辑年份标签 ${notifier.yearScanDone}/${notifier.yearScanTotal}'
+                                : '正在读取专辑年份标签...',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                        SizedBox(
+                          width: 160,
+                          child: LinearProgressIndicator(
+                            value: notifier.yearScanTotal > 0
+                                ? notifier.yearScanDone /
+                                      notifier.yearScanTotal
+                                : null,
+                            minHeight: 4,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
 
                 // 列表部分
                 Expanded(
@@ -199,7 +326,10 @@ class _AlbumListState extends State<AlbumList> {
                         builder: (context) {
                           final albums = notifier.songsByAlbum;
                           // 使用缓存的排序结果
-                          var albumNames = _getSortedAlbums(albums).toList();
+                          var albumNames = _getSortedAlbums(
+                            notifier,
+                            albums,
+                          ).toList();
 
                           // 应用搜索过滤逻辑（支持拼音搜索）
                           if (_searchKeyword.isNotEmpty) {
@@ -248,123 +378,186 @@ class _AlbumListState extends State<AlbumList> {
                             scrollSpeed: ScrollConfig.speed,
                             animationCurve: ScrollConfig.curve,
                             builder: (context, controller, physics, _) =>
-                                GridView.builder(
-                                  controller: controller,
-                                  physics: physics,
-                                  padding: const EdgeInsets.fromLTRB(
-                                    16,
-                                    0,
-                                    16,
-                                    8,
-                                  ),
-                                  gridDelegate:
-                                      const SliverGridDelegateWithMaxCrossAxisExtent(
-                                        maxCrossAxisExtent: 200,
-                                        childAspectRatio: 0.8,
-                                        crossAxisSpacing: 16,
-                                        mainAxisSpacing: 16,
-                                      ),
-                                  itemCount: albumNames.length,
-                                  itemBuilder: (context, index) {
-                                    final albumName = albumNames[index];
-                                    final songs = albums[albumName]!;
-                                    // 封面已经从 Song 解耦，用第一首歌的封面代表专辑
-                                    final representativeSong = songs.first;
-
-                                    return HoverPlayRegion(
-                                      builder: (context, hovered) => InkWell(
-                                        onTap: () {
-                                          if (_scrollController.hasClients) {
-                                            _savedScrollOffset =
-                                                _scrollController.offset;
-                                          }
-                                          notifier.setActiveAlbumView(
-                                            albumName,
-                                          );
-                                        },
-                                        borderRadius: BorderRadius.circular(
-                                          12.0,
+                                notifier.isAlbumGridView
+                                ? GridView.builder(
+                                    key: const ValueKey('album_grid_view'),
+                                    controller: controller,
+                                    physics: physics,
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      0,
+                                      16,
+                                      8,
+                                    ),
+                                    gridDelegate:
+                                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                                          maxCrossAxisExtent: 200,
+                                          childAspectRatio: 0.8,
+                                          crossAxisSpacing: 16,
+                                          mainAxisSpacing: 16,
                                         ),
-                                        child: Card(
-                                          clipBehavior: Clip.antiAlias,
-                                          elevation:
-                                              CustomBackgroundSurfaces.cardElevationOverBackground(
-                                                settings,
-                                              ),
-                                          color:
-                                              CustomBackgroundSurfaces.panelColor(
-                                                settings,
-                                                Theme.of(context)
-                                                    .colorScheme
-                                                    .surfaceContainerLow,
-                                              ),
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Expanded(
-                                                child: Stack(
-                                                  fit: StackFit.expand,
-                                                  children: [
-                                                    _AlbumCoverTile(
-                                                      filePath:
-                                                          representativeSong
-                                                              .filePath,
-                                                    ),
-                                                    Positioned(
-                                                      right: 8,
-                                                      bottom: 8,
-                                                      child: HoverPlayButton(
-                                                        visible: hovered,
-                                                        tooltip:
-                                                            '播放专辑 $albumName',
-                                                        onPressed: () =>
-                                                            notifier
-                                                                .playAlbumGroup(
-                                                                  albumName,
-                                                                ),
+                                    itemCount: albumNames.length,
+                                    itemBuilder: (context, index) {
+                                      final albumName = albumNames[index];
+                                      final songs = albums[albumName]!;
+                                      // 封面已经从 Song 解耦，用第一首歌的封面代表专辑
+                                      final representativeSong = songs.first;
+                                      final albumYear =
+                                          _cachedAlbumYears[albumName];
+
+                                      return HoverPlayRegion(
+                                        builder: (context, hovered) => InkWell(
+                                          onTap: () {
+                                            if (_scrollController.hasClients) {
+                                              _savedScrollOffset =
+                                                  _scrollController.offset;
+                                            }
+                                            notifier.setActiveAlbumView(
+                                              albumName,
+                                            );
+                                          },
+                                          borderRadius: BorderRadius.circular(
+                                            12.0,
+                                          ),
+                                          child: Card(
+                                            clipBehavior: Clip.antiAlias,
+                                            elevation:
+                                                CustomBackgroundSurfaces.cardElevationOverBackground(
+                                                  settings,
+                                                ),
+                                            color:
+                                                CustomBackgroundSurfaces.panelColor(
+                                                  settings,
+                                                  Theme.of(context)
+                                                      .colorScheme
+                                                      .surfaceContainerLow,
+                                                ),
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Expanded(
+                                                  child: Stack(
+                                                    fit: StackFit.expand,
+                                                    children: [
+                                                      _AlbumCoverTile(
+                                                        filePath:
+                                                            representativeSong
+                                                                .filePath,
                                                       ),
+                                                      Positioned(
+                                                        right: 8,
+                                                        bottom: 8,
+                                                        child: HoverPlayButton(
+                                                          visible: hovered,
+                                                          tooltip:
+                                                              '播放专辑 $albumName',
+                                                          onPressed: () =>
+                                                              notifier
+                                                                  .playAlbumGroup(
+                                                                    albumName,
+                                                                  ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding: const EdgeInsets.all(
+                                                    8.0,
+                                                  ),
+                                                  child: Text(
+                                                    albumName,
+                                                    style: Theme.of(
+                                                      context,
+                                                    ).textTheme.titleMedium,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8.0,
+                                                      ),
+                                                  child: Text(
+                                                    _albumSubtitle(
+                                                      albumYear,
+                                                      songs.length,
                                                     ),
-                                                  ],
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: Theme.of(
+                                                      context,
+                                                    ).textTheme.bodySmall,
+                                                  ),
                                                 ),
-                                              ),
-                                              Padding(
-                                                padding: const EdgeInsets.all(
-                                                  8.0,
-                                                ),
-                                                child: Text(
-                                                  albumName,
-                                                  style: Theme.of(
-                                                    context,
-                                                  ).textTheme.titleMedium,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ),
-                                              Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8.0,
-                                                    ),
-                                                child: Text(
-                                                  '共 ${songs.length} 首歌曲',
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: Theme.of(
-                                                    context,
-                                                  ).textTheme.bodySmall,
-                                                ),
-                                              ),
-                                              const SizedBox(height: 8),
-                                            ],
+                                                const SizedBox(height: 8),
+                                              ],
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    );
-                                  },
-                                ),
+                                      );
+                                    },
+                                  )
+                                : ListView.builder(
+                                    key: const ValueKey('album_list_view'),
+                                    controller: controller,
+                                    physics: physics,
+                                    itemExtent: songTileExtentOf(context),
+                                    itemCount: albumNames.length,
+                                    itemBuilder: (context, index) {
+                                      final albumName = albumNames[index];
+                                      final songs = albums[albumName]!;
+                                      final representativeSong = songs.first;
+                                      final albumYear =
+                                          _cachedAlbumYears[albumName];
+
+                                      return HoverPlayRegion(
+                                        builder: (context, hovered) => ListTile(
+                                          leading: _AlbumCoverThumb(
+                                            filePath:
+                                                representativeSong.filePath,
+                                          ),
+                                          title: Text(
+                                            albumName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          subtitle: Text(
+                                            _albumSubtitle(
+                                              albumYear,
+                                              songs.length,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          trailing: HoverPlayButton(
+                                            visible: hovered,
+                                            tooltip: '播放专辑 $albumName',
+                                            onPressed: () => notifier
+                                                .playAlbumGroup(albumName),
+                                          ),
+                                          onTap: () {
+                                            if (_scrollController.hasClients) {
+                                              _savedScrollOffset =
+                                                  _scrollController.offset;
+                                            }
+                                            notifier.setActiveAlbumView(
+                                              albumName,
+                                            );
+                                          },
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              12.0,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
                           );
                         },
                       ),
@@ -404,6 +597,50 @@ class _AlbumCoverTile extends StatelessWidget {
             },
           );
         },
+      ),
+    );
+  }
+}
+
+class _AlbumCoverThumb extends StatelessWidget {
+  final String filePath;
+
+  const _AlbumCoverThumb({required this.filePath});
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        width: 44,
+        height: 44,
+        color: colorScheme.secondaryContainer,
+        child: SongCoverBuilder(
+          filePath: filePath,
+          builder: (context, cover) {
+            if (cover == null || cover.isEmpty) {
+              return Icon(
+                Icons.album,
+                size: 24,
+                color: colorScheme.onSecondaryContainer,
+              );
+            }
+            return Image.memory(
+              cacheWidth: 100,
+              cover,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (context, error, stackTrace) {
+                return Icon(
+                  Icons.album,
+                  size: 24,
+                  color: colorScheme.onSecondaryContainer,
+                );
+              },
+            );
+          },
+        ),
       ),
     );
   }

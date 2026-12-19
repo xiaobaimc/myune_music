@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -105,6 +106,26 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
         const PopupMenuItem<String>(value: 'add', child: Text('添加歌单')),
       );
     } else {
+      final hasSongs =
+          playlistNotifier.playlists[index].songFilePaths.isNotEmpty;
+      menuItems.add(
+        PopupMenuItem<String>(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          value: 'play',
+          enabled: hasSongs,
+          child: Row(
+            children: [
+              Icon(
+                Icons.play_arrow_rounded,
+                color: hasSongs ? iconColor : Theme.of(context).disabledColor,
+              ),
+              const SizedBox(width: 5),
+              const Text("播放歌单"),
+            ],
+          ),
+        ),
+      );
       menuItems.add(
         PopupMenuItem<String>(
           height: 36,
@@ -166,7 +187,9 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
       items: menuItems,
     );
 
-    if (result == 'add') {
+    if (result == 'play' && index != null) {
+      await playlistNotifier.playPlaylistAtIndex(index);
+    } else if (result == 'add') {
       if (context.mounted) {
         _showAddPlaylistDialog(context, playlistNotifier);
       }
@@ -217,7 +240,9 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
         Expanded(
           child: Selector<PlaylistContentNotifier, (String, int)>(
             selector: (_, n) => (
-              n.playlists.map((e) => '${e.id}:${e.name}').join(','),
+              n.playlists
+                  .map((e) => '${e.id}:${e.name}:${e.songFilePaths.isNotEmpty}')
+                  .join(','),
               n.selectedIndex,
             ),
             builder: (context, data, _) {
@@ -249,6 +274,9 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
                               isDefault: playlists[index].isDefault,
                               isSelected: selectedIndex == index,
                               isFolderBased: playlists[index].isFolderBased,
+                              hasSongs:
+                                  playlists[index].songFilePaths.isNotEmpty,
+                              onPlay: () => notifier.playPlaylistAtIndex(index),
                               onSecondaryTap: (position) {
                                 _showContextMenu(position, index, context);
                               },
@@ -667,6 +695,8 @@ class PlaylistTileWidget extends StatefulWidget {
   final String name;
   final bool isDefault;
   final bool isSelected;
+  final bool hasSongs;
+  final VoidCallback onPlay;
   final void Function(Offset position) onSecondaryTap;
   final bool isFolderBased;
 
@@ -676,6 +706,8 @@ class PlaylistTileWidget extends StatefulWidget {
     required this.name,
     required this.isDefault,
     required this.isSelected,
+    required this.hasSongs,
+    required this.onPlay,
     required this.onSecondaryTap,
     this.isFolderBased = false,
   });
@@ -691,6 +723,7 @@ class _PlaylistTileWidgetState extends State<PlaylistTileWidget> {
   Widget build(BuildContext context) {
     final notifier = context.read<PlaylistContentNotifier>();
     final colorScheme = Theme.of(context).colorScheme;
+    final showIndicator = widget.isSelected || (_isHovered && widget.hasSongs);
 
     return MouseRegion(
       onEnter: (_) => setState(() => _isHovered = true),
@@ -702,33 +735,170 @@ class _PlaylistTileWidgetState extends State<PlaylistTileWidget> {
             : _isHovered
             ? Colors.grey.withValues(alpha: 0.1)
             : Colors.transparent,
-        child: InkWell(
-          onTap: () => notifier.setSelectedIndex(widget.index),
-          onSecondaryTapDown: (details) {
-            widget.onSecondaryTap(details.globalPosition);
-          },
-          child: ListTile(
-            title: Row(
-              children: [
-                Expanded(
-                  child: AnimatedScale(
-                    duration: const Duration(milliseconds: 200),
-                    scale: widget.isSelected ? 1.05 : 1.0,
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      widget.name,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: widget.isSelected ? colorScheme.primary : null,
+        child: Stack(
+          alignment: Alignment.centerRight,
+          children: [
+            InkWell(
+              onTap: () => notifier.setSelectedIndex(widget.index),
+              onSecondaryTapDown: (details) {
+                widget.onSecondaryTap(details.globalPosition);
+              },
+              child: ListTile(
+                title: AnimatedPadding(
+                  duration: const Duration(milliseconds: 150),
+                  curve: Curves.easeOut,
+                  // 选中常驻指示或悬停显示图标时，统一让出右侧最小空间；文件夹图标随之平滑左移不消失
+                  padding: EdgeInsets.only(right: showIndicator ? 18.0 : 0.0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: AnimatedScale(
+                          duration: const Duration(milliseconds: 200),
+                          scale: widget.isSelected ? 1.05 : 1.0,
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            widget.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: widget.isSelected
+                                  ? colorScheme.primary
+                                  : null,
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
+                      if (widget.isFolderBased)
+                        const Padding(
+                          padding: EdgeInsets.only(left: 2.0),
+                          child: Icon(
+                            Icons.folder,
+                            size: 16,
+                            color: Colors.grey,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                if (widget.isFolderBased)
-                  const Icon(Icons.folder, size: 16, color: Colors.grey),
-              ],
+                selected: widget.isSelected,
+              ),
             ),
-            selected: widget.isSelected,
+            if (widget.isSelected || widget.hasSongs)
+              Positioned(
+                right: 6,
+                child: _PlaylistInlinePlayIcon(
+                  visible: showIndicator,
+                  canPlay: widget.hasSongs,
+                  isSelected: widget.isSelected,
+                  tooltip: '播放歌单 ${widget.name}',
+                  onPressed: widget.onPlay,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PlaylistInlinePlayIcon extends StatefulWidget {
+  final bool visible;
+  final bool canPlay;
+  final bool isSelected;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  const _PlaylistInlinePlayIcon({
+    required this.visible,
+    required this.canPlay,
+    required this.isSelected,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  @override
+  State<_PlaylistInlinePlayIcon> createState() =>
+      _PlaylistInlinePlayIconState();
+}
+
+class _PlaylistInlinePlayIconState extends State<_PlaylistInlinePlayIcon> {
+  bool _iconHovered = false;
+
+  @override
+  void didUpdateWidget(covariant _PlaylistInlinePlayIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if ((!widget.visible || !widget.canPlay) && _iconHovered) {
+      _iconHovered = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final activeColor = colorScheme.primary;
+    final idleColor = widget.isSelected
+        ? activeColor.withValues(alpha: 0.78)
+        : colorScheme.onSurfaceVariant.withValues(alpha: 0.78);
+    final interactive = widget.visible && widget.canPlay;
+    final isFlipped = interactive && _iconHovered;
+
+    Widget iconBody = AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        color: isFlipped
+            ? activeColor.withValues(alpha: 0.12)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: TweenAnimationBuilder<double>(
+        tween: Tween<double>(begin: math.pi, end: isFlipped ? 0.0 : math.pi),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeInOutCubic,
+        builder: (context, angle, _) {
+          // 翻转进度 0（朝左指示）-> 1（朝右播放），同步过渡颜色
+          final progress = (1.0 - angle / math.pi).clamp(0.0, 1.0);
+          final iconColor = Color.lerp(idleColor, activeColor, progress);
+          final transform = Matrix4.identity()
+            ..setEntry(3, 2, 0.002)
+            ..rotateY(angle);
+          return Transform(
+            alignment: Alignment.center,
+            transform: transform,
+            child: Icon(Icons.play_arrow_rounded, size: 18, color: iconColor),
+          );
+        },
+      ),
+    );
+
+    if (interactive) {
+      iconBody = Tooltip(
+        message: widget.tooltip,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _iconHovered = true),
+          onExit: (_) => setState(() => _iconHovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onPressed,
+            child: iconBody,
+          ),
+        ),
+      );
+    }
+
+    return ExcludeSemantics(
+      excluding: !interactive,
+      child: IgnorePointer(
+        ignoring: !interactive,
+        child: Focus(
+          canRequestFocus: interactive,
+          descendantsAreFocusable: interactive,
+          child: AnimatedOpacity(
+            opacity: widget.visible ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 150),
+            curve: Curves.easeOut,
+            child: iconBody,
           ),
         ),
       ),

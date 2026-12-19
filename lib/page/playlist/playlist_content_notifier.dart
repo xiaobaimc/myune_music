@@ -31,6 +31,7 @@ import '../../services/search_index_store.dart';
 import '../../services/notification_service.dart';
 import '../../utils/search_debouncer.dart';
 import '../../lyrics/lyrics_handler.dart';
+import '../song_list/library_group_sort.dart';
 
 enum SortCriterion { title, artist, dateModified, file, random, trackNumber }
 
@@ -60,11 +61,16 @@ class _ReplayGainScanResult {
   });
 }
 
-class _GenreReadResult {
+class _ExtraTagsReadResult {
   final String? genre;
+  final int? year;
   final int modifiedMs;
 
-  const _GenreReadResult({required this.genre, required this.modifiedMs});
+  const _ExtraTagsReadResult({
+    required this.genre,
+    required this.year,
+    required this.modifiedMs,
+  });
 }
 
 class EqualizerPreset {
@@ -101,6 +107,8 @@ class PlaylistContentNotifier extends ChangeNotifier {
 
   List<Song> _allSongs = []; // 所有不重复歌曲的集合
   List<Song> get allSongs => _allSongs;
+  int _libraryDataVersion = 0; // 曲库数据版本号，用于专辑/歌手/流派排序缓存失效
+  int get libraryDataVersion => _libraryDataVersion;
 
   // --- 元数据缓存 ---
   final Map<String, SongMetadataCacheEntry> _songMetadataCache = {};
@@ -109,13 +117,20 @@ class PlaylistContentNotifier extends ChangeNotifier {
   final Map<String, DateTime> _recentlyVerifiedMetadata = {};
   static const Duration _metadataVerifyCooldown = Duration(seconds: 10);
 
-  // --- 流派标签按需补读 ---
-  bool _isScanningGenres = false;
-  int _genreScanDone = 0;
-  int _genreScanTotal = 0;
-  bool get isScanningGenres => _isScanningGenres;
-  int get genreScanDone => _genreScanDone;
-  int get genreScanTotal => _genreScanTotal;
+  // --- 扩展标签（流派/年份）按需补读 ---
+  bool _isScanningExtraTags = false;
+  bool _scanningNeedGenre = false;
+  bool _scanningNeedYear = false;
+  bool _pendingScanNeedGenre = false;
+  bool _pendingScanNeedYear = false;
+  int _extraTagScanDone = 0;
+  int _extraTagScanTotal = 0;
+  bool get isScanningGenres => _isScanningExtraTags && _scanningNeedGenre;
+  int get genreScanDone => _extraTagScanDone;
+  int get genreScanTotal => _extraTagScanTotal;
+  bool get isScanningYearTags => _isScanningExtraTags && _scanningNeedYear;
+  int get yearScanDone => _extraTagScanDone;
+  int get yearScanTotal => _extraTagScanTotal;
 
   // --- 封面加载队列 ---
   final Set<String> _visibleCoverPaths = {};
@@ -353,11 +368,18 @@ class PlaylistContentNotifier extends ChangeNotifier {
   String get activeDetailTitle => _activeDetailTitle;
   List<Song> get activeSongList => _activeSongList;
 
-  // --- 专辑/歌手筛选状态（保存在 Notifier 中）---
+  // --- 专辑/歌手筛选与视图模式状态（仅保存在 Notifier 内存中，不持久化）---
   bool _hideSingleSongAlbums = false;
   bool _hideSingleSongArtists = false;
+  bool _isAlbumGridView = true;
+  bool _isArtistGridView = false;
+  bool _isGenreGridView = false;
+
   bool get hideSingleSongAlbums => _hideSingleSongAlbums;
   bool get hideSingleSongArtists => _hideSingleSongArtists;
+  bool get isAlbumGridView => _isAlbumGridView;
+  bool get isArtistGridView => _isArtistGridView;
+  bool get isGenreGridView => _isGenreGridView;
 
   void toggleHideSingleSongAlbums() {
     _hideSingleSongAlbums = !_hideSingleSongAlbums;
@@ -367,6 +389,79 @@ class PlaylistContentNotifier extends ChangeNotifier {
   void toggleHideSingleSongArtists() {
     _hideSingleSongArtists = !_hideSingleSongArtists;
     notifyListeners();
+  }
+
+  void toggleAlbumViewMode() {
+    _isAlbumGridView = !_isAlbumGridView;
+    notifyListeners();
+  }
+
+  void toggleArtistViewMode() {
+    _isArtistGridView = !_isArtistGridView;
+    notifyListeners();
+  }
+
+  void toggleGenreViewMode() {
+    _isGenreGridView = !_isGenreGridView;
+    notifyListeners();
+  }
+
+  // --- 专辑/歌手/流派列表页排序设置（持久化到 SharedPreferences）---
+  static const _albumListSortKey = 'album_list_sort';
+  static const _artistListSortKey = 'artist_list_sort';
+  static const _genreListSortKey = 'genre_list_sort';
+
+  LibraryGroupSortOption _albumListSort = const LibraryGroupSortOption();
+  LibraryGroupSortOption _artistListSort = const LibraryGroupSortOption();
+  LibraryGroupSortOption _genreListSort = const LibraryGroupSortOption();
+
+  LibraryGroupSortOption get albumListSort => _albumListSort;
+  LibraryGroupSortOption get artistListSort => _artistListSort;
+  LibraryGroupSortOption get genreListSort => _genreListSort;
+
+  Future<void> _loadLibrarySortSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    _albumListSort = LibraryGroupSortOption.tryParse(
+      prefs.getString(_albumListSortKey),
+      allowedFields: albumGroupSortFields,
+    );
+    _artistListSort = LibraryGroupSortOption.tryParse(
+      prefs.getString(_artistListSortKey),
+      allowedFields: artistGroupSortFields,
+    );
+    _genreListSort = LibraryGroupSortOption.tryParse(
+      prefs.getString(_genreListSortKey),
+      allowedFields: genreGroupSortFields,
+    );
+  }
+
+  Future<void> setAlbumListSort(LibraryGroupSortOption option) async {
+    if (_albumListSort == option) return;
+    _albumListSort = option;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_albumListSortKey, option.storageValue);
+  }
+
+  Future<void> setArtistListSort(LibraryGroupSortOption option) async {
+    if (_artistListSort == option) return;
+    _artistListSort = option;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_artistListSortKey, option.storageValue);
+  }
+
+  Future<void> setGenreListSort(LibraryGroupSortOption option) async {
+    if (_genreListSort == option) return;
+    _genreListSort = option;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_genreListSortKey, option.storageValue);
+  }
+
+  // 查询单首歌曲缓存中的修改时间（用于“最近更新”排序）
+  int? getSongModifiedMs(String filePath) {
+    return _songMetadataCache[_normalizePath(filePath)]?.modifiedMs;
   }
 
   // --- 存储从JSON加载的排序信息 ---
@@ -465,6 +560,8 @@ class PlaylistContentNotifier extends ChangeNotifier {
 
     // 加载现有的播放列表
     await _loadPlaylists();
+    // 加载专辑/歌手/流派列表排序设置
+    await _loadLibrarySortSettings();
     // 加载播放模式
     await loadPlayMode();
     // 加载音量设置
@@ -988,6 +1085,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
             ? Duration(milliseconds: cached.durationMs!)
             : null,
         genre: cached.genre,
+        year: LibraryGroupSorter.normalizeYear(cached.year),
       );
     }
 
@@ -1040,6 +1138,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
       }
 
       final genre = _normalizeGenre(metadata.genre);
+      final year = LibraryGroupSorter.normalizeYear(metadata.year);
       _songMetadataCache[cacheKey] = SongMetadataCacheEntry(
         title: title,
         artist: artist,
@@ -1047,7 +1146,8 @@ class PlaylistContentNotifier extends ChangeNotifier {
         durationMs: metadata.durationMs?.toInt(),
         modifiedMs: stat.modified.millisecondsSinceEpoch,
         genre: genre,
-        extraTagsLoaded: true,
+        year: year,
+        extraTagsVersion: SongMetadataCacheEntry.currentExtraTagsVersion,
       );
       _scheduleMetadataCacheSave();
     } catch (e) {
@@ -1062,6 +1162,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
       albumArt: null,
       duration: duration,
       genre: _normalizeGenre(_songMetadataCache[cacheKey]?.genre),
+      year: LibraryGroupSorter.normalizeYear(_songMetadataCache[cacheKey]?.year),
     );
   }
 
@@ -1154,7 +1255,8 @@ class PlaylistContentNotifier extends ChangeNotifier {
           durationMs: cachedEntry.durationMs,
           modifiedMs: cachedEntry.modifiedMs,
           genre: cachedEntry.genre,
-          extraTagsLoaded: cachedEntry.extraTagsLoaded,
+          year: cachedEntry.year,
+          extraTagsVersion: cachedEntry.extraTagsVersion,
         );
       }
 
@@ -1167,14 +1269,12 @@ class PlaylistContentNotifier extends ChangeNotifier {
         _coverlessPaths.add(cacheKey);
       }
 
-      return Song(
+      return basicSong.copyWith(
         title: title,
         artist: artist,
         album: album,
-        filePath: filePath,
         albumArt: cover,
         duration: duration,
-        genre: basicSong.genre,
       );
     } catch (e) {
       return basicSong;
@@ -1182,16 +1282,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
   }
 
   Song _copySongWithCover(Song song, Uint8List? cover) {
-    return Song(
-      title: song.title,
-      artist: song.artist,
-      album: song.album,
-      filePath: song.filePath,
-      albumArt: cover,
-      duration: song.duration,
-      trackNumber: song.trackNumber,
-      genre: song.genre,
-    );
+    return song.copyWith(albumArt: cover);
   }
 
   // 为系统媒体会话构建封面
@@ -1236,8 +1327,10 @@ class PlaylistContentNotifier extends ChangeNotifier {
   }) {
     final targetPath = _normalizePath(filePath);
     bool updated = false;
+    bool allSongsUpdated = false;
 
-    void updateList(List<Song> songs) {
+    bool updateList(List<Song> songs) {
+      bool listUpdated = false;
       for (int i = 0; i < songs.length; i++) {
         if (songs[i].normalizedPath == targetPath) {
           final newSong = updater(songs[i]);
@@ -1245,9 +1338,11 @@ class PlaylistContentNotifier extends ChangeNotifier {
           if (!identical(newSong, songs[i])) {
             songs[i] = newSong;
             updated = true;
+            listUpdated = true;
           }
         }
       }
+      return listUpdated;
     }
 
     for (final playlist in _playlists) {
@@ -1257,7 +1352,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
     }
 
     // 同步更新不同来源的歌曲列表以保持状态一致
-    updateList(_allSongs);
+    allSongsUpdated = updateList(_allSongs);
     updateList(_currentPlaylistSongs);
     updateList(_activeSongList);
     updateList(_filteredSongs);
@@ -1280,6 +1375,10 @@ class PlaylistContentNotifier extends ChangeNotifier {
       }
     }
 
+    if (allSongsUpdated) {
+      _libraryDataVersion++;
+    }
+
     if (updated && notify) {
       notifyListeners();
     }
@@ -1293,32 +1392,21 @@ class PlaylistContentNotifier extends ChangeNotifier {
     bool notify = true,
   }) {
     return _updateSongInCollections(filePath, (song) {
-      return Song(
+      return song.copyWith(
         title: entry.title,
         artist: entry.artist,
         album: entry.album,
-        filePath: song.filePath,
-        albumArt: song.albumArt,
         duration: entry.durationMs != null
             ? Duration(milliseconds: entry.durationMs!)
             : song.duration,
-        trackNumber: song.trackNumber,
         genre: entry.genre,
+        year: LibraryGroupSorter.normalizeYear(entry.year),
       );
     }, notify: notify);
   }
 
   Song _markSongMissing(Song song) {
-    return Song(
-      title: song.title,
-      artist: '文件不存在 (解析失败)',
-      album: song.album,
-      filePath: song.filePath,
-      albumArt: null,
-      duration: song.duration,
-      trackNumber: song.trackNumber,
-      genre: song.genre,
-    );
+    return song.copyWith(artist: '文件不存在 (解析失败)', albumArt: null);
   }
 
   // 后台校验更新歌曲的元数据
@@ -1384,7 +1472,8 @@ class PlaylistContentNotifier extends ChangeNotifier {
           durationMs: metadata.durationMs?.toInt(),
           modifiedMs: modifiedMs,
           genre: _normalizeGenre(metadata.genre),
-          extraTagsLoaded: true,
+          year: LibraryGroupSorter.normalizeYear(metadata.year),
+          extraTagsVersion: SongMetadataCacheEntry.currentExtraTagsVersion,
         );
 
         _songMetadataCache[cacheKey] = entry;
@@ -1412,118 +1501,153 @@ class PlaylistContentNotifier extends ChangeNotifier {
   }
 
   // 按需补读流派标签，供流派页使用
-  // 旧版本缓存没有 genre 字段，这里只在用户打开流派页时扫描一次并写入缓存
-  Future<void> ensureGenreTagsLoaded() async {
-    if (_isScanningGenres || !_allSongsLoaded) {
+  Future<void> ensureGenreTagsLoaded() =>
+      ensureExtraTagsLoaded(requireGenre: true);
+
+  // 按需补读年份标签，供专辑页使用
+  Future<void> ensureYearTagsLoaded() =>
+      ensureExtraTagsLoaded(requireYear: true);
+
+  // 统一按需补读扩展标签（流派 + 年份）
+  // 单次读取同时写入 genre 与 year 并将 extraTagsVersion 升至最新，避免重复扫描
+  Future<void> ensureExtraTagsLoaded({
+    bool requireGenre = false,
+    bool requireYear = false,
+  }) async {
+    if ((!requireGenre && !requireYear) || !_allSongsLoaded) {
       return;
     }
 
-    final pending = <Song>[];
-    for (final song in _allSongs) {
-      final entry = _songMetadataCache[song.normalizedPath];
-      if (entry == null || !entry.extraTagsLoaded) {
-        pending.add(song);
+    if (_isScanningExtraTags) {
+      if (requireGenre) _pendingScanNeedGenre = true;
+      if (requireYear) _pendingScanNeedYear = true;
+      return;
+    }
+
+    var needGenre = requireGenre;
+    var needYear = requireYear;
+
+    while (needGenre || needYear) {
+      final pending = <Song>[];
+      for (final song in _allSongs) {
+        final entry = _songMetadataCache[song.normalizedPath];
+        final missingGenre = needGenre && (entry == null || !entry.hasGenreTag);
+        final missingYear = needYear && (entry == null || !entry.hasYearTag);
+        if (missingGenre || missingYear) {
+          pending.add(song);
+        }
       }
-    }
 
-    if (pending.isEmpty) {
-      return;
-    }
+      if (pending.isEmpty) {
+        needGenre = _pendingScanNeedGenre;
+        needYear = _pendingScanNeedYear;
+        _pendingScanNeedGenre = false;
+        _pendingScanNeedYear = false;
+        continue;
+      }
 
-    _isScanningGenres = true;
-    _genreScanTotal = pending.length;
-    _genreScanDone = 0;
-    notifyListeners();
+      _isScanningExtraTags = true;
+      _scanningNeedGenre = needGenre;
+      _scanningNeedYear = needYear;
+      _extraTagScanTotal = pending.length;
+      _extraTagScanDone = 0;
+      notifyListeners();
 
-    const batchSize = 6;
-    final notifyStopwatch = Stopwatch()..start();
+      const batchSize = 6;
+      final notifyStopwatch = Stopwatch()..start();
 
-    try {
-      for (var i = 0; i < pending.length; i += batchSize) {
-        final end = (i + batchSize < pending.length)
-            ? i + batchSize
-            : pending.length;
-        final batch = pending.sublist(i, end);
+      try {
+        for (var i = 0; i < pending.length; i += batchSize) {
+          final end = (i + batchSize < pending.length)
+              ? i + batchSize
+              : pending.length;
+          final batch = pending.sublist(i, end);
 
-        final results = <String, _GenreReadResult?>{};
-        await Future.wait(
-          batch.map((song) async {
-            results[song.normalizedPath] = await _readGenreForSong(song);
-          }),
-        );
+          final results = <String, _ExtraTagsReadResult?>{};
+          await Future.wait(
+            batch.map((song) async {
+              results[song.normalizedPath] = await _readExtraTagsForSong(song);
+            }),
+          );
 
-        var changed = false;
-        for (final song in batch) {
-          final cacheKey = song.normalizedPath;
-          final previous = _songMetadataCache[cacheKey];
-          final result = results[cacheKey];
-          final genre = result?.genre;
-          final modifiedMs = result?.modifiedMs ?? 0;
+          var changed = false;
+          for (final song in batch) {
+            final cacheKey = song.normalizedPath;
+            final previous = _songMetadataCache[cacheKey];
+            final result = results[cacheKey];
+            final genre = result?.genre;
+            final year = result?.year;
+            final modifiedMs = result?.modifiedMs ?? 0;
 
-          if (previous == null) {
-            _songMetadataCache[cacheKey] = SongMetadataCacheEntry(
-              title: song.title,
-              artist: song.artist,
-              album: song.album,
-              durationMs: song.duration?.inMilliseconds,
-              modifiedMs: modifiedMs,
-              genre: genre,
-              extraTagsLoaded: true,
-            );
-          } else {
-            _songMetadataCache[cacheKey] = SongMetadataCacheEntry(
-              title: previous.title,
-              artist: previous.artist,
-              album: previous.album,
-              durationMs: previous.durationMs,
-              // 不在这里更新修改时间：文件若已变化，交给后台元数据校验去完整刷新
-              modifiedMs: previous.modifiedMs,
-              // 读取失败时保留已有流派，避免因为一次 IO 失败把标签清空
-              genre: result == null ? previous.genre : genre,
-              extraTagsLoaded: true,
-            );
+            if (previous == null) {
+              _songMetadataCache[cacheKey] = SongMetadataCacheEntry(
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                durationMs: song.duration?.inMilliseconds,
+                modifiedMs: modifiedMs,
+                genre: genre,
+                year: year,
+                extraTagsVersion:
+                    SongMetadataCacheEntry.currentExtraTagsVersion,
+              );
+            } else {
+              _songMetadataCache[cacheKey] = SongMetadataCacheEntry(
+                title: previous.title,
+                artist: previous.artist,
+                album: previous.album,
+                durationMs: previous.durationMs,
+                // 不在这里更新修改时间：文件若已变化，交给后台元数据校验去完整刷新
+                modifiedMs: previous.modifiedMs,
+                // 读取失败时保留已有标签，避免因为一次 IO 失败把标签清空
+                genre: result == null ? previous.genre : genre,
+                year: result == null ? previous.year : year,
+                extraTagsVersion:
+                    SongMetadataCacheEntry.currentExtraTagsVersion,
+              );
+            }
+
+            changed |= _updateSongInCollections(song.filePath, (existing) {
+              final targetGenre = result == null ? existing.genre : genre;
+              final targetYear = result == null ? existing.year : year;
+              // 扩展标签没有变化时不替换 Song 对象，避免无意义地重建列表
+              if (existing.genre == targetGenre &&
+                  existing.year == targetYear) {
+                return existing;
+              }
+              return existing.copyWith(genre: targetGenre, year: targetYear);
+            }, notify: false);
           }
 
-          changed |= _updateSongInCollections(song.filePath, (existing) {
-            final targetGenre = result == null ? existing.genre : genre;
-            // 流派没有变化时不替换 Song 对象，避免无意义地重建整个歌曲列表
-            if (existing.genre == targetGenre) {
-              return existing;
-            }
-            return Song(
-              title: existing.title,
-              artist: existing.artist,
-              album: existing.album,
-              filePath: existing.filePath,
-              albumArt: existing.albumArt,
-              duration: existing.duration,
-              trackNumber: existing.trackNumber,
-              genre: targetGenre,
-            );
-          }, notify: false);
-        }
+          _extraTagScanDone = end;
+          if (changed) {
+            _scheduleMetadataCacheSave();
+          }
 
-        _genreScanDone = end;
-        if (changed) {
-          _scheduleMetadataCacheSave();
+          // 批量扫描时按时间节流通知，避免页面过于频繁地重建
+          if (notifyStopwatch.elapsedMilliseconds >= 250 ||
+              _extraTagScanDone == _extraTagScanTotal) {
+            notifyStopwatch.reset();
+            notifyListeners();
+          }
         }
-
-        // 批量扫描时按时间节流通知，避免流派页过于频繁地重建
-        if (notifyStopwatch.elapsedMilliseconds >= 250 ||
-            _genreScanDone == _genreScanTotal) {
-          notifyStopwatch.reset();
-          notifyListeners();
-        }
+      } finally {
+        _isScanningExtraTags = false;
+        _scanningNeedGenre = false;
+        _scanningNeedYear = false;
+        _extraTagScanDone = _extraTagScanTotal;
+        _scheduleMetadataCacheSave();
+        notifyListeners();
       }
-    } finally {
-      _isScanningGenres = false;
-      _genreScanDone = _genreScanTotal;
-      _scheduleMetadataCacheSave();
-      notifyListeners();
+
+      needGenre = _pendingScanNeedGenre;
+      needYear = _pendingScanNeedYear;
+      _pendingScanNeedGenre = false;
+      _pendingScanNeedYear = false;
     }
   }
 
-  Future<_GenreReadResult?> _readGenreForSong(Song song) async {
+  Future<_ExtraTagsReadResult?> _readExtraTagsForSong(Song song) async {
     final normalizedPath = Uri.file(
       song.filePath,
     ).toFilePath(windows: Platform.isWindows);
@@ -1546,8 +1670,9 @@ class PlaylistContentNotifier extends ChangeNotifier {
         ),
       );
 
-      return _GenreReadResult(
+      return _ExtraTagsReadResult(
         genre: _normalizeGenre(metadata.genre),
+        year: LibraryGroupSorter.normalizeYear(metadata.year),
         modifiedMs: stat.modified.millisecondsSinceEpoch,
       );
     } catch (_) {
@@ -3618,6 +3743,42 @@ class PlaylistContentNotifier extends ChangeNotifier {
     await _startPlaybackNow();
   }
 
+  // 直接从歌单列表后台起播指定歌单（不切换当前选中的浏览歌单）
+  Future<void> playPlaylistAtIndex(int playlistIndex) async {
+    if (playlistIndex < 0 || playlistIndex >= _playlists.length) {
+      return;
+    }
+
+    final playlist = _playlists[playlistIndex];
+    final count = playlist.songFilePaths.length;
+    if (count == 0) {
+      _notificationService.info('该歌单为空');
+      return;
+    }
+
+    // 切换到歌单播放模式，清空独立队列
+    _isUsingQueue = false;
+    _currentPlayingQueue = null;
+    _currentPlayingQueueFilePaths = null;
+    _currentQueueIndex = -1;
+
+    // 随机模式从歌单内随机一首开始，顺序/单曲循环从第一首开始
+    final startIndex = _playMode == PlayMode.shuffle
+        ? _random.nextInt(count)
+        : 0;
+
+    _playingPlaylist = playlist;
+    _playingSongIndex = startIndex;
+
+    if (_playMode == PlayMode.shuffle) {
+      _generateShuffledIndices(count: count);
+      _shuffledIndices.remove(startIndex);
+      _shuffledIndices.insert(0, startIndex);
+    }
+
+    await _startPlaybackNow();
+  }
+
   Future<void> _startPlaybackNow() async {
     Song? songToPlay;
     String? songFilePath;
@@ -5261,6 +5422,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
     }
 
     _allSongs = dedupedSongs;
+    _libraryDataVersion++;
 
     // 在后台 Isolate 中执行
     unawaited(_buildSearchIndices());
@@ -5293,6 +5455,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
     // 在内存中对歌曲列表进行排序
     final song = _allSongs.removeAt(oldIndex);
     _allSongs.insert(newIndex, song);
+    _libraryDataVersion++;
 
     // 提取出新的文件路径顺序
     final newPathOrder = _allSongs.map((s) => s.filePath).toList();

@@ -3,6 +3,8 @@ import 'package:uuid/uuid.dart';
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
+const Object _unset = Object();
+
 class Song {
   final String title;
   final String artist;
@@ -13,6 +15,7 @@ class Song {
   final Duration? duration;
   final int? trackNumber;
   final String? genre;
+  final int? year;
 
   Song({
     required this.title,
@@ -23,7 +26,38 @@ class Song {
     this.duration,
     this.trackNumber,
     this.genre,
+    this.year,
   }) : normalizedPath = p.normalize(filePath);
+
+  Song copyWith({
+    String? title,
+    String? artist,
+    String? album,
+    String? filePath,
+    Object? albumArt = _unset,
+    Object? duration = _unset,
+    Object? trackNumber = _unset,
+    Object? genre = _unset,
+    Object? year = _unset,
+  }) {
+    return Song(
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      album: album ?? this.album,
+      filePath: filePath ?? this.filePath,
+      albumArt: identical(albumArt, _unset)
+          ? this.albumArt
+          : albumArt as Uint8List?,
+      duration: identical(duration, _unset)
+          ? this.duration
+          : duration as Duration?,
+      trackNumber: identical(trackNumber, _unset)
+          ? this.trackNumber
+          : trackNumber as int?,
+      genre: identical(genre, _unset) ? this.genre : genre as String?,
+      year: identical(year, _unset) ? this.year : year as int?,
+    );
+  }
 
   Map<String, dynamic> toJson() {
     return {
@@ -31,31 +65,41 @@ class Song {
       'artist': artist,
       'filePath': filePath,
       'genre': genre,
+      'year': year,
     };
   }
 
   factory Song.fromJson(Map<String, dynamic> json) {
+    final rawYear = json['year'];
     return Song(
       title: json['title'],
       artist: json['artist'],
       filePath: json['filePath'],
       genre: json['genre'] as String?,
+      year: rawYear is int ? rawYear : (rawYear is num ? rawYear.toInt() : null),
     );
   }
 }
 
 // 歌单歌曲元数据缓存
 class SongMetadataCacheEntry {
+  // 0: 未读取扩展标签
+  // 1: 仅读取过流派（兼容旧版 extraTagsLoaded: true）
+  // 2: 已读取流派与年份
+  static const int currentExtraTagsVersion = 2;
+
   final String title;
   final String artist;
   final String album;
   final int? durationMs;
   final int modifiedMs;
   final String? genre;
+  final int? year;
+  final int extraTagsVersion;
 
-  // 是否已经读取过扩展标签
-  // 旧版本缓存没有这个字段，需要按 false 处理并在之后补读一次
-  final bool extraTagsLoaded;
+  bool get hasGenreTag => extraTagsVersion >= 1;
+  bool get hasYearTag => extraTagsVersion >= 2;
+  bool get extraTagsLoaded => extraTagsVersion >= currentExtraTagsVersion;
 
   const SongMetadataCacheEntry({
     required this.title,
@@ -64,7 +108,8 @@ class SongMetadataCacheEntry {
     required this.modifiedMs,
     this.durationMs,
     this.genre,
-    this.extraTagsLoaded = false,
+    this.year,
+    this.extraTagsVersion = 0,
   });
 
   Map<String, dynamic> toJson() {
@@ -75,11 +120,23 @@ class SongMetadataCacheEntry {
       'durationMs': durationMs,
       'modifiedMs': modifiedMs,
       'genre': genre,
-      'extraTagsLoaded': extraTagsLoaded,
+      'year': year,
+      'extraTagsVersion': extraTagsVersion,
+      // 保留旧字段，避免回退版本时无法识别已读流派
+      'extraTagsLoaded': hasGenreTag,
     };
   }
 
   factory SongMetadataCacheEntry.fromJson(Map<String, dynamic> json) {
+    final rawVersion = json['extraTagsVersion'];
+    final int version = rawVersion is int
+        ? rawVersion
+        : (json['extraTagsLoaded'] == true ? 1 : 0);
+    final rawYear = json['year'];
+    final int? parsedYear = rawYear is int
+        ? rawYear
+        : (rawYear is num ? rawYear.toInt() : null);
+
     return SongMetadataCacheEntry(
       title: json['title'] ?? '',
       artist: json['artist'] ?? '',
@@ -87,7 +144,8 @@ class SongMetadataCacheEntry {
       durationMs: json['durationMs'],
       modifiedMs: json['modifiedMs'] ?? 0,
       genre: json['genre'] as String?,
-      extraTagsLoaded: json['extraTagsLoaded'] ?? false,
+      year: parsedYear,
+      extraTagsVersion: version,
     );
   }
 }

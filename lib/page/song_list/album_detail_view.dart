@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import '../../widgets/sort_dialog.dart';
 import '../playlist/playlist_content_notifier.dart';
+import 'library_group_sort.dart';
 import 'song_list_detail_page.dart';
 import '../../services/notification_service.dart';
 
@@ -38,6 +39,10 @@ class AlbumDetailView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final notifier = context.watch<PlaylistContentNotifier>();
+    final albumYear = LibraryGroupSorter.resolveAlbumYear(
+      notifier.activeDetailTitle,
+      notifier.activeSongList,
+    );
 
     return Column(
       children: [
@@ -48,6 +53,7 @@ class AlbumDetailView extends StatelessWidget {
             return _AlbumHeader(
               title: notifier.activeDetailTitle,
               songCount: notifier.activeSongList.length,
+              year: albumYear,
               cover: _findAlbumCover(notifier),
               isSearching: notifier.isSearching,
               onBack: onBack,
@@ -93,6 +99,7 @@ class AlbumDetailView extends StatelessWidget {
 class _AlbumHeader extends StatefulWidget {
   final String title;
   final int songCount;
+  final int? year;
   final Uint8List? cover;
   final bool isSearching;
   final VoidCallback onBack;
@@ -104,6 +111,7 @@ class _AlbumHeader extends StatefulWidget {
   const _AlbumHeader({
     required this.title,
     required this.songCount,
+    this.year,
     required this.cover,
     required this.isSearching,
     required this.onBack,
@@ -227,6 +235,7 @@ class _AlbumHeaderState extends State<_AlbumHeader> {
                             key: const ValueKey('album_header_info'),
                             title: widget.title,
                             songCount: widget.songCount,
+                            year: widget.year,
                             foreground: foreground,
                             subtleForeground: subtleForeground,
                           ),
@@ -267,6 +276,7 @@ class _AlbumHeaderState extends State<_AlbumHeader> {
 class _HeaderAlbumInfo extends StatelessWidget {
   final String title;
   final int songCount;
+  final int? year;
   final Color foreground;
   final Color subtleForeground;
 
@@ -274,6 +284,7 @@ class _HeaderAlbumInfo extends StatelessWidget {
     super.key,
     required this.title,
     required this.songCount,
+    this.year,
     required this.foreground,
     required this.subtleForeground,
   });
@@ -281,6 +292,9 @@ class _HeaderAlbumInfo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final subtitle = year != null
+        ? '$year · 共 $songCount 首歌曲'
+        : '共 $songCount 首歌曲';
 
     return Align(
       alignment: Alignment.centerLeft,
@@ -302,7 +316,7 @@ class _HeaderAlbumInfo extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            '共 $songCount 首歌曲',
+            subtitle,
             textAlign: TextAlign.left,
             style: theme.textTheme.bodySmall?.copyWith(color: subtleForeground),
           ),
