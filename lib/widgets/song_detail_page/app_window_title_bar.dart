@@ -23,7 +23,17 @@ class AppWindowTitleBar extends StatelessWidget {
             child: Row(
               children: [
                 IconButton(
-                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 28,
+                    height: 28,
+                  ),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(28, 28),
+                    fixedSize: const Size(28, 28),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  iconSize: 20,
                   icon: Icon(
                     Icons.arrow_back,
                     color: Theme.of(context).textTheme.bodyLarge?.color,
@@ -32,15 +42,25 @@ class AppWindowTitleBar extends StatelessWidget {
                     Navigator.of(context).pop();
                   },
                   tooltip: '返回',
-                  padding: EdgeInsets.zero,
                 ),
+                const SizedBox(width: 4),
                 IconButton(
-                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 28,
+                    height: 28,
+                  ),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(28, 28),
+                    fixedSize: const Size(28, 28),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  iconSize: 20,
                   icon: const Icon(Icons.more_horiz),
                   onPressed: onSettingsPressed,
                   tooltip: '歌词设置',
-                  padding: EdgeInsets.zero,
                 ),
+                const SizedBox(width: 6),
                 Image.asset(
                   'assets/images/icon/icon.png',
                   width: 21,

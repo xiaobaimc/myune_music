@@ -170,6 +170,20 @@ class _PersonalizationTabState extends State<PersonalizationTab> {
             context.read<SettingsProvider>().setShowAlbumName(value);
           },
         ),
+        // 隐藏歌单指示器
+        SwitchListTile(
+          title: const Row(
+            children: [
+              Text('隐藏歌单指示器'),
+              SizedBox(width: 4),
+              InfoIcon('隐藏歌单列表右侧的指示器及悬停快捷播放按钮'),
+            ],
+          ),
+          value: settings.hidePlaylistIndicator,
+          onChanged: (value) {
+            context.read<SettingsProvider>().setHidePlaylistIndicator(value);
+          },
+        ),
         const Divider(height: 24),
         // 自定义背景图
         const CustomBackgroundSettings(),

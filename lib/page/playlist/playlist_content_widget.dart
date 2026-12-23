@@ -24,8 +24,30 @@ enum ManagementMode { manual, folder }
 double songTileExtentOf(BuildContext context) =>
     72.0 + Theme.of(context).visualDensity.baseSizeAdjustment.dy;
 
-class PlaylistContentWidget extends StatelessWidget {
+class PlaylistContentWidget extends StatefulWidget {
   const PlaylistContentWidget({super.key});
+
+  @override
+  State<PlaylistContentWidget> createState() => _PlaylistContentWidgetState();
+}
+
+class _PlaylistContentWidgetState extends State<PlaylistContentWidget> {
+  static const double _minContentWidth = 280.0;
+  static const double _resizeHandleWidth = 8.0;
+
+  double? _draggingSidebarWidth;
+  bool _isDividerHovered = false;
+
+  void _commitSidebarWidth(SettingsProvider settings, double maxSidebarWidth) {
+    final width = _draggingSidebarWidth;
+    if (width == null) return;
+    final clamped = width.clamp(
+      SettingsProvider.minPlaylistSidebarWidth,
+      maxSidebarWidth,
+    );
+    setState(() => _draggingSidebarWidth = null);
+    settings.setPlaylistSidebarWidth(clamped);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -40,21 +62,104 @@ class PlaylistContentWidget extends StatelessWidget {
         settings,
         colorScheme.surface,
       ),
-      child: Row(
-        children: [
-          // 竖屏时隐藏歌单列表
-          if (!isPortrait) ...[
-            const SizedBox(width: 150, child: PlaylistListWidget()),
-            VerticalDivider(
-              width: 1,
-              thickness: 1,
-              color: colorScheme.outlineVariant,
-              indent: 0,
-              endIndent: 0,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final maxSidebarWidth = math.max(
+            SettingsProvider.minPlaylistSidebarWidth,
+            math.min(
+              SettingsProvider.maxPlaylistSidebarWidth,
+              constraints.maxWidth - _minContentWidth,
             ),
-          ],
-          const Expanded(child: HeadSongListWidget()),
-        ],
+          );
+          final sidebarWidth =
+              (_draggingSidebarWidth ?? settings.playlistSidebarWidth).clamp(
+                SettingsProvider.minPlaylistSidebarWidth,
+                maxSidebarWidth,
+              );
+          final isResizing = _draggingSidebarWidth != null;
+
+          return Stack(
+            children: [
+              Row(
+                children: [
+                  // 竖屏时隐藏歌单列表
+                  if (!isPortrait) ...[
+                    SizedBox(
+                      key: const ValueKey('playlist_sidebar_container'),
+                      width: sidebarWidth,
+                      child: const PlaylistListWidget(),
+                    ),
+                    VerticalDivider(
+                      width: 1,
+                      thickness: 1,
+                      color: colorScheme.outlineVariant,
+                      indent: 0,
+                      endIndent: 0,
+                    ),
+                  ],
+                  const Expanded(child: HeadSongListWidget()),
+                ],
+              ),
+              if (!isPortrait)
+                Positioned(
+                  left: sidebarWidth - _resizeHandleWidth / 2 + 0.5,
+                  top: 0,
+                  bottom: 0,
+                  width: _resizeHandleWidth,
+                  child: _buildResizableDividerHandle(
+                    colorScheme: colorScheme,
+                    settings: settings,
+                    currentWidth: sidebarWidth,
+                    maxSidebarWidth: maxSidebarWidth,
+                    isActive: _isDividerHovered || isResizing,
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildResizableDividerHandle({
+    required ColorScheme colorScheme,
+    required SettingsProvider settings,
+    required double currentWidth,
+    required double maxSidebarWidth,
+    required bool isActive,
+  }) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) => setState(() => _isDividerHovered = true),
+      onExit: (_) => setState(() => _isDividerHovered = false),
+      child: GestureDetector(
+        key: const ValueKey('playlist_sidebar_resize_handle'),
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragStart: (_) {
+          setState(() => _draggingSidebarWidth = currentWidth);
+        },
+        onHorizontalDragUpdate: (details) {
+          final next =
+              ((_draggingSidebarWidth ?? currentWidth) + details.delta.dx)
+                  .clamp(
+                    SettingsProvider.minPlaylistSidebarWidth,
+                    maxSidebarWidth,
+                  );
+          setState(() => _draggingSidebarWidth = next);
+        },
+        onHorizontalDragEnd: (_) =>
+            _commitSidebarWidth(settings, maxSidebarWidth),
+        onHorizontalDragCancel: () =>
+            _commitSidebarWidth(settings, maxSidebarWidth),
+        child: Center(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            width: isActive ? 2 : 0,
+            color: isActive
+                ? colorScheme.primary.withValues(alpha: 0.7)
+                : Colors.transparent,
+          ),
+        ),
       ),
     );
   }
@@ -92,7 +197,9 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
     BuildContext context,
   ) async {
     final RenderBox overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox;
+        Overlay.of(context, rootOverlay: true).context.findRenderObject()
+            as RenderBox;
+    final localPosition = overlay.globalToLocal(position);
     final playlistNotifier = Provider.of<PlaylistContentNotifier>(
       context,
       listen: false,
@@ -140,23 +247,20 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
           ),
         ),
       );
-      // 只有非默认歌单才能删除
-      if (!playlistNotifier.playlists[index].isDefault) {
-        menuItems.add(
-          PopupMenuItem<String>(
-            height: 36,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            value: 'delete',
-            child: Row(
-              children: [
-                Icon(Icons.delete_outline, color: iconColor),
-                const SizedBox(width: 5),
-                const Text("删除歌单"),
-              ],
-            ),
+      menuItems.add(
+        PopupMenuItem<String>(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          value: 'delete',
+          child: Row(
+            children: [
+              Icon(Icons.delete_outline, color: iconColor),
+              const SizedBox(width: 5),
+              const Text("删除歌单"),
+            ],
           ),
-        );
-      }
+        ),
+      );
       // 如果是基于文件夹的播放列表，添加编辑文件夹选项
       if (playlistNotifier.playlists[index].isFolderBased) {
         menuItems.add(
@@ -178,11 +282,12 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
 
     final result = await showMenu(
       context: context,
+      useRootNavigator: true,
       position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        overlay.size.width - position.dx,
-        overlay.size.height - position.dy,
+        localPosition.dx,
+        localPosition.dy,
+        overlay.size.width - localPosition.dx,
+        overlay.size.height - localPosition.dy,
       ),
       items: menuItems,
     );
@@ -194,12 +299,7 @@ class _PlaylistListWidgetState extends State<PlaylistListWidget> {
         _showAddPlaylistDialog(context, playlistNotifier);
       }
     } else if (result == 'delete' && index != null) {
-      final bool deleted = await playlistNotifier.deletePlaylist(index);
-      if (!deleted && context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('默认歌单不可删除')),
-        ); // 这里不改了，因为这句话可能用户永远都看不到
-      }
+      await playlistNotifier.deletePlaylist(index);
     } else if (result == 'edit' && index != null) {
       if (context.mounted) {
         _showEditPlaylistDialog(context, index, playlistNotifier);
@@ -723,7 +823,12 @@ class _PlaylistTileWidgetState extends State<PlaylistTileWidget> {
   Widget build(BuildContext context) {
     final notifier = context.read<PlaylistContentNotifier>();
     final colorScheme = Theme.of(context).colorScheme;
-    final showIndicator = widget.isSelected || (_isHovered && widget.hasSongs);
+    final hidePlaylistIndicator = context.select<SettingsProvider, bool>(
+      (s) => s.hidePlaylistIndicator,
+    );
+    final showIndicator =
+        !hidePlaylistIndicator &&
+        (widget.isSelected || (_isHovered && widget.hasSongs));
 
     return MouseRegion(
       onEnter: (_) => setState(() => _isHovered = true),
@@ -782,7 +887,7 @@ class _PlaylistTileWidgetState extends State<PlaylistTileWidget> {
                 selected: widget.isSelected,
               ),
             ),
-            if (widget.isSelected || widget.hasSongs)
+            if (!hidePlaylistIndicator && (widget.isSelected || widget.hasSongs))
               Positioned(
                 right: 6,
                 child: _PlaylistInlinePlayIcon(
@@ -1355,7 +1460,7 @@ class _HeadSongListWidgetState extends State<HeadSongListWidget> {
                   child:
                       Selector<
                         PlaylistContentNotifier,
-                        (bool, List<Song>, bool, Set<String>, int)
+                        (bool, List<Song>, bool, Set<String>, int, bool)
                       >(
                         selector: (_, notifier) {
                           // 根据是否在搜索，决定使用哪个列表
@@ -1369,6 +1474,7 @@ class _HeadSongListWidgetState extends State<HeadSongListWidget> {
                             notifier.isMultiSelectMode,
                             notifier.selectedSongPaths,
                             notifier.selectedIndex,
+                            notifier.playlists.isEmpty,
                           );
                         },
                         // shouldRebuild: (previous, next) => previous != next,
@@ -1380,6 +1486,7 @@ class _HeadSongListWidgetState extends State<HeadSongListWidget> {
                             isMultiSelectMode,
                             selectedSongPaths,
                             selectedIndex,
+                            isPlaylistsEmpty,
                           ) = data;
 
                           if (isLoading) {
@@ -1388,7 +1495,11 @@ class _HeadSongListWidgetState extends State<HeadSongListWidget> {
                             );
                           }
                           if (selectedIndex == -1) {
-                            return const Center(child: Text('请选择一个歌单'));
+                            return Center(
+                              child: Text(
+                                isPlaylistsEmpty ? '暂无歌单，请先添加歌单' : '请选择一个歌单',
+                              ),
+                            );
                           }
                           if (songs.isEmpty) {
                             // 根据是否在搜索显示不同的提示
@@ -1946,7 +2057,11 @@ class _SongTileWidgetState extends State<SongTileWidget>
     PlaylistContentNotifier playlistNotifier,
   ) async {
     final notifier = context.read<PlaylistContentNotifier>();
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final overlay =
+        Overlay.of(context, rootOverlay: true).context.findRenderObject()
+            as RenderBox;
+    final localPosition = overlay.globalToLocal(position);
+    final rootNavigator = Navigator.of(context, rootNavigator: true);
     final colorScheme = Theme.of(context).colorScheme;
     final iconColor = colorScheme.primary.withValues(alpha: 0.8);
 
@@ -1961,13 +2076,14 @@ class _SongTileWidgetState extends State<SongTileWidget>
 
     final result = await showMenu<String>(
       context: context,
+      useRootNavigator: true,
       elevation: 6,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        overlay.size.width - position.dx,
-        overlay.size.height - position.dy,
+        localPosition.dx,
+        localPosition.dy,
+        overlay.size.width - localPosition.dx,
+        overlay.size.height - localPosition.dy,
       ),
       items: <PopupMenuEntry<String>>[
         PopupMenuItem<String>(
@@ -1996,7 +2112,7 @@ class _SongTileWidgetState extends State<SongTileWidget>
                     Icons.playlist_add_circle_outlined,
                     color: iconColor,
                   ),
-                  onPressed: () => Navigator.pop(context, 'addToQueue'),
+                  onPressed: () => rootNavigator.pop('addToQueue'),
                 ),
                 IconButton(
                   tooltip: '作为下一首播放',
@@ -2004,18 +2120,18 @@ class _SongTileWidgetState extends State<SongTileWidget>
                     Icons.play_circle_outline_outlined,
                     color: iconColor,
                   ),
-                  onPressed: () => Navigator.pop(context, 'nextSong'),
+                  onPressed: () => rootNavigator.pop('nextSong'),
                 ),
                 IconButton(
                   tooltip: '显示文件',
                   icon: Icon(Icons.folder_outlined, color: iconColor),
-                  onPressed: () => Navigator.pop(context, 'showInExplorer'),
+                  onPressed: () => rootNavigator.pop('showInExplorer'),
                 ),
                 // 添加到歌单按钮
                 IconButton(
                   tooltip: '添加到歌单',
                   icon: Icon(Icons.playlist_add, color: iconColor),
-                  onPressed: () => Navigator.pop(context, 'addToPlaylist'),
+                  onPressed: () => rootNavigator.pop('addToPlaylist'),
                 ),
                 if (!isFolderBasedPlaylist)
                   IconButton(
@@ -2024,7 +2140,7 @@ class _SongTileWidgetState extends State<SongTileWidget>
                       Icons.delete_outline_outlined,
                       color: colorScheme.error.withValues(alpha: 0.8),
                     ),
-                    onPressed: () => Navigator.pop(context, 'deleteSong'),
+                    onPressed: () => rootNavigator.pop('deleteSong'),
                   ),
               ],
             ),
@@ -2116,7 +2232,7 @@ class _SongTileWidgetState extends State<SongTileWidget>
                             borderRadius: BorderRadius.circular(16),
                             mouseCursor: SystemMouseCursors.click,
                             onTap: () =>
-                                Navigator.pop(context, 'goToArtist_$artist'),
+                                rootNavigator.pop('goToArtist_$artist'),
                             child: Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 12,

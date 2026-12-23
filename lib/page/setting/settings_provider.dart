@@ -75,6 +75,14 @@ class SettingsProvider with ChangeNotifier {
   static const _backgroundImageBlurKey = 'backgroundImageBlur'; // 背景图模糊强度
   static const _railSurfaceOpacityKey = 'railSurfaceOpacity'; // 侧边导航栏不透明度
   static const _panelSurfaceOpacityKey = 'panelSurfaceOpacity'; // 卡片/面板不透明度
+  static const _hidePlaylistIndicatorKey =
+      'hidePlaylistIndicator'; // 隐藏歌单指示器及内联快捷播放按钮
+  static const _playlistSidebarWidthKey = 'playlistSidebarWidth'; // 歌单侧边栏宽度
+  static const _lastSelectedPlaylistIdKey =
+      'lastSelectedPlaylistId'; // 上次选中的歌单 ID
+
+  static const double minPlaylistSidebarWidth = 150.0;
+  static const double maxPlaylistSidebarWidth = 420.0;
 
   int _maxLinesPerLyric = 2;
   double _fontSize = 22.0; // 默认字体大小
@@ -116,6 +124,9 @@ class SettingsProvider with ChangeNotifier {
   double _backgroundImageBlur = 20.0; // 毛玻璃模式下的背景模糊强度
   double _railSurfaceOpacity = 0.65; // 侧边导航栏背景不透明度
   double _panelSurfaceOpacity = 0.6; // 卡片/面板背景不透明度
+  bool _hidePlaylistIndicator = false; // 默认显示歌单指示器
+  double _playlistSidebarWidth = minPlaylistSidebarWidth; // 歌单侧边栏宽度
+  String? _lastSelectedPlaylistId; // 上次选中的歌单 ID
 
   bool _enableGlobalHotkeys = true;
   HotKey? _playPauseHotKey;
@@ -191,6 +202,10 @@ class SettingsProvider with ChangeNotifier {
 
   // 卡片/面板背景不透明度
   double get panelSurfaceOpacity => _panelSurfaceOpacity;
+
+  bool get hidePlaylistIndicator => _hidePlaylistIndicator;
+  double get playlistSidebarWidth => _playlistSidebarWidth;
+  String? get lastSelectedPlaylistId => _lastSelectedPlaylistId;
 
   // 缓存的背景图文件是否存在（异步检测结果）
   bool get customBackgroundFileExists => _backgroundFileExists;
@@ -305,6 +320,11 @@ class SettingsProvider with ChangeNotifier {
     _backgroundImageBlur = prefs.getDouble(_backgroundImageBlurKey) ?? 20.0;
     _railSurfaceOpacity = prefs.getDouble(_railSurfaceOpacityKey) ?? 0.65;
     _panelSurfaceOpacity = prefs.getDouble(_panelSurfaceOpacityKey) ?? 0.6;
+    _hidePlaylistIndicator = prefs.getBool(_hidePlaylistIndicatorKey) ?? false;
+    _playlistSidebarWidth =
+        (prefs.getDouble(_playlistSidebarWidthKey) ?? minPlaylistSidebarWidth)
+            .clamp(minPlaylistSidebarWidth, maxPlaylistSidebarWidth);
+    _lastSelectedPlaylistId = prefs.getString(_lastSelectedPlaylistIdKey);
     if (_enableLoudness && _enableReplayGain) {
       _enableReplayGain = false;
       await prefs.setBool(_enableReplayGainKey, false);
@@ -725,6 +745,41 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_panelSurfaceOpacityKey, clamped);
+  }
+
+  void setHidePlaylistIndicator(bool value) async {
+    if (_hidePlaylistIndicator == value) return;
+    _hidePlaylistIndicator = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_hidePlaylistIndicatorKey, value);
+  }
+
+  void setPlaylistSidebarWidth(double width) async {
+    final clamped = width.clamp(
+      minPlaylistSidebarWidth,
+      maxPlaylistSidebarWidth,
+    );
+    if (_playlistSidebarWidth == clamped) return;
+    _playlistSidebarWidth = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_playlistSidebarWidthKey, clamped);
+  }
+
+  void setLastSelectedPlaylistId(String? playlistId) async {
+    final normalized = (playlistId == null || playlistId.isEmpty)
+        ? null
+        : playlistId;
+    if (_lastSelectedPlaylistId == normalized) return;
+    _lastSelectedPlaylistId = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (normalized == null) {
+      await prefs.remove(_lastSelectedPlaylistIdKey);
+    } else {
+      await prefs.setString(_lastSelectedPlaylistIdKey, normalized);
+    }
   }
 
   static BackgroundMaskStyle _backgroundMaskStyleFromString(String? value) {

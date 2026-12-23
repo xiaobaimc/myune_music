@@ -1012,11 +1012,30 @@ class PlaylistContentNotifier extends ChangeNotifier {
 
   // --- 歌单相关 ---
 
+  @visibleForTesting
+  static int resolveInitialSelectedIndex(
+    List<Playlist> playlists,
+    String? lastSelectedPlaylistId,
+  ) {
+    if (playlists.isEmpty) return -1;
+    if (lastSelectedPlaylistId != null && lastSelectedPlaylistId.isNotEmpty) {
+      final matchedIndex = playlists.indexWhere(
+        (playlist) => playlist.id == lastSelectedPlaylistId,
+      );
+      if (matchedIndex != -1) return matchedIndex;
+    }
+    return 0;
+  }
+
   Future<void> _loadPlaylists() async {
+    await _settingsProvider.initializationFuture;
     final List<Playlist> loadedPlaylists = await _playlistManager
         .loadPlaylists();
     _playlists = loadedPlaylists;
-    _selectedIndex = _playlists.isNotEmpty ? 0 : -1;
+    _selectedIndex = resolveInitialSelectedIndex(
+      _playlists,
+      _settingsProvider.lastSelectedPlaylistId,
+    );
     // await _updateAllSongsList();
     notifyListeners();
 
@@ -1035,6 +1054,11 @@ class PlaylistContentNotifier extends ChangeNotifier {
   void setSelectedIndex(int index) {
     if (_selectedIndex == index) return;
     _selectedIndex = index;
+    if (index >= 0 && index < _playlists.length) {
+      _settingsProvider.setLastSelectedPlaylistId(_playlists[index].id);
+    } else if (index == -1) {
+      _settingsProvider.setLastSelectedPlaylistId(null);
+    }
     // 切换歌单时退出多选模式
     if (_isMultiSelectMode) {
       _isMultiSelectMode = false;
@@ -2008,6 +2032,7 @@ class PlaylistContentNotifier extends ChangeNotifier {
 
     _playlists.add(playlist);
     _selectedIndex = _playlists.length - 1;
+    _settingsProvider.setLastSelectedPlaylistId(playlist.id);
     notifyListeners();
 
     // 如果是基于文件夹的播放列表，先完成扫描再执行后续操作
@@ -2297,11 +2322,6 @@ class PlaylistContentNotifier extends ChangeNotifier {
     }
 
     final playlistToDelete = _playlists[index];
-    if (playlistToDelete.isDefault) {
-      _notificationService.error('默认歌单不可删除');
-      return false;
-    }
-
     final deletedPlaylistName = playlistToDelete.name;
 
     // 如果正在播放的歌单被删除，则停止播放
@@ -2324,6 +2344,13 @@ class PlaylistContentNotifier extends ChangeNotifier {
     // 将新的列表和新的索引赋值给状态变量
     _playlists = newPlaylists;
     _selectedIndex = newSelectedIndex;
+
+    // 同步持久化上次选中的歌单 ID
+    if (_selectedIndex >= 0 && _selectedIndex < _playlists.length) {
+      _settingsProvider.setLastSelectedPlaylistId(_playlists[_selectedIndex].id);
+    } else {
+      _settingsProvider.setLastSelectedPlaylistId(null);
+    }
 
     // 根据新的选中状态，更新右侧的歌曲列表显示
     if (_selectedIndex == -1) {
@@ -4200,12 +4227,6 @@ class PlaylistContentNotifier extends ChangeNotifier {
   // 排序歌单
   Future<void> reorderPlaylist(int oldIndex, int newIndex) async {
     if (oldIndex == newIndex) return;
-
-    if (_playlists[oldIndex].isDefault || _playlists[newIndex].isDefault) {
-      _notificationService.info('默认歌单不能改变顺序');
-      notifyListeners();
-      return;
-    }
 
     final String? selectedId = _selectedIndex != -1
         ? _playlists[_selectedIndex].id
