@@ -7,9 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '测试构建版本号（仅上传 Actions Artifact，不创建 Release；留空则读取 pubspec.yaml）'
+        description: '构建版本号（留空则自动读取 pubspec.yaml 的 version）'
         required: false
         default: ''
+        type: string
+      create_release:
+        description: '构建完成后自动创建草稿 Release（Draft）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -23,16 +29,19 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      is_tag: ${{ steps.meta.outputs.is_tag }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+      should_release: ${{ steps.meta.outputs.should_release }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version and validate tag
+      - name: Resolve version and validate release state
         id: meta
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           PUBSPEC_VER=$(sed -n 's/^version:[[:space:]]*\([^[:space:]#+]*\).*/\1/p' pubspec.yaml | head -n 1 | tr -d '\r')
@@ -44,16 +53,49 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
-            if [[ "${VERSION}" != "${PUBSPEC_VER}" ]]; then
-              echo "::error::Git Tag (${VERSION}) 与 pubspec.yaml (${PUBSPEC_VER}) 版本号不一致，请先更新 pubspec.yaml 后再打 Tag！"
-              exit 1
-            fi
-            IS_TAG="true"
+            SHOULD_BUILD="true"
+            SHOULD_RELEASE="true"
           else
             RAW_VER="${INPUT_VERSION:-${PUBSPEC_VER}}"
             VERSION="${RAW_VER#v}"
             TAG="v${VERSION}"
-            IS_TAG="false"
+            SHOULD_BUILD="true"
+            if [[ "${INPUT_CREATE_RELEASE}" == "true" ]]; then
+              SHOULD_RELEASE="true"
+            else
+              SHOULD_RELEASE="false"
+            fi
+          fi
+
+          # 检查该 Tag 是否已存在“已发布”的 Release
+          if [[ "${SHOULD_RELEASE}" == "true" ]]; then
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+
+            if [[ "${HTTP_STATUS}" == "200" ]]; then
+              if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+                echo "::notice::Release ${TAG} 已发布（通常由草稿 Release 点击 Publish 自动创建 Tag 触发），跳过重复构建。"
+                SHOULD_BUILD="false"
+                SHOULD_RELEASE="false"
+              else
+                echo "::error::Release ${TAG} 已存在且已发布！请先更新 pubspec.yaml 版本号或在输入框填写新版本号。"
+                exit 1
+              fi
+            elif [[ "${HTTP_STATUS}" != "404" ]]; then
+              echo "::error::检查现有 Release 状态失败（HTTP ${HTTP_STATUS}）"
+              exit 1
+            fi
+          fi
+
+          if [[ "${SHOULD_BUILD}" == "true" && "${SHOULD_RELEASE}" == "true" && "${VERSION}" != "${PUBSPEC_VER}" ]]; then
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              echo "::error::Git Tag (${VERSION}) 与 pubspec.yaml (${PUBSPEC_VER}) 版本号不一致，请先更新 pubspec.yaml 后再打 Tag！"
+              exit 1
+            else
+              echo "::warning::输入的版本号 (${VERSION}) 与 pubspec.yaml (${PUBSPEC_VER}) 不一致，将继续按 ${VERSION} 构建并创建草稿 Release。"
+            fi
           fi
 
           if [[ "${VERSION}" == *-* ]]; then
@@ -62,16 +104,18 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
-          echo "Resolved tag=${TAG}, version=${VERSION}, is_tag=${IS_TAG}, is_prerelease=${IS_PRERELEASE}"
+          echo "Resolved tag=${TAG}, version=${VERSION}, should_build=${SHOULD_BUILD}, should_release=${SHOULD_RELEASE}, is_prerelease=${IS_PRERELEASE}"
           {
             echo "version=${VERSION}"
             echo "tag=${TAG}"
-            echo "is_tag=${IS_TAG}"
+            echo "should_build=${SHOULD_BUILD}"
+            echo "should_release=${SHOULD_RELEASE}"
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -136,6 +180,7 @@ jobs:
 
   build-linux:
     needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -227,7 +272,7 @@ jobs:
 
   release:
     needs: [prepare, build-windows, build-linux]
-    if: needs.prepare.outputs.is_tag == 'true'
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -245,6 +290,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: ${{ needs.prepare.outputs.version }}
           draft: true
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
