@@ -1,10 +1,14 @@
+#ifndef MyAppVersion
+  #define MyAppVersion "0.9.8"
+#endif
+
 [Setup]
 AppName=MyuneMusic
-AppVersion=0.9.8
+AppVersion={#MyAppVersion}
 AppPublisher=Myune
 DefaultDirName={autopf}\MyuneMusic
 DefaultGroupName=MyuneMusic
-OutputBaseFilename=MyuneMusic_v0.9.8_setup_windows-x64
+OutputBaseFilename=MyuneMusic_v{#MyAppVersion}_setup_windows-x64
 Compression=lzma
 SolidCompression=yes
 OutputDir=output_setup
@@ -14,7 +18,7 @@ UninstallDisplayName=MyuneMusic
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinese"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinese"; MessagesFile: "installer\ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

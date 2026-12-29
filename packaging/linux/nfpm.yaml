@@ -1,0 +1,48 @@
+name: "myune-music"
+arch: "amd64"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "sound"
+priority: "optional"
+maintainer: "xiaobai <xiaobai101180@gmail.com>"
+description: |
+  Myune Music - A cross-platform local music player built with Flutter.
+  基于 Flutter 构建的跨平台本地音乐播放器。
+vendor: "Myune"
+homepage: "https://github.com/xiaobaimc/myune_music"
+license: "Apache-2.0"
+
+umask: 0o022
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0t64 | libgtk-3-0
+      - libkeybinder-3.0-0
+      - libayatana-appindicator3-1
+  rpm:
+    depends:
+      - libgtk-3.so.0()(64bit)
+      - libkeybinder-3.0.so.0()(64bit)
+      - libayatana-appindicator3.so.1()(64bit)
+
+contents:
+  - src: build/linux/x64/release/bundle/
+    dst: /opt/myune_music
+    type: tree
+  - src: /opt/myune_music/myune_music
+    dst: /usr/bin/myune-music
+    type: symlink
+  - src: packaging/linux/com.example.myune_music.desktop
+    dst: /usr/share/applications/com.example.myune_music.desktop
+    file_info:
+      mode: 0644
+  - src: build/packaging/icons/256x256/myune_music.png
+    dst: /usr/share/icons/hicolor/256x256/apps/myune_music.png
+    file_info:
+      mode: 0644
+  - src: build/packaging/icons/512x512/myune_music.png
+    dst: /usr/share/icons/hicolor/512x512/apps/myune_music.png
+    file_info:
+      mode: 0644

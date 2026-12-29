@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Myune Music
+GenericName=Music Player
+GenericName[zh_CN]=音乐播放器
+Comment=A cross-platform local music player built with Flutter
+Comment[zh_CN]=基于 Flutter 构建的跨平台本地音乐播放器
+Exec=/opt/myune_music/myune_music %U
+Icon=myune_music
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=com.example.myune_music
+StartupNotify=true

@@ -7,8 +7,11 @@ import 'tabs/playback_settings_tab.dart';
 import 'tabs/hotkeys_tab.dart';
 import 'tabs/advanced_tab.dart';
 
-// 定义应用版本号常量
-const String appVersion = '0.9.8';
+// 定义应用版本号常量（CI 构建时可通过 --dart-define=APP_VERSION=... 覆盖）
+const String appVersion = String.fromEnvironment(
+  'APP_VERSION',
+  defaultValue: '0.9.8',
+);
 
 class SettingPage extends StatefulWidget {
   const SettingPage({super.key});

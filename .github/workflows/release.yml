@@ -1,0 +1,252 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '测试构建版本号（仅上传 Actions Artifact，不创建 Release；留空则读取 pubspec.yaml）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and validate tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PUBSPEC_VER=$(sed -n 's/^version:[[:space:]]*\([^[:space:]#+]*\).*/\1/p' pubspec.yaml | head -n 1 | tr -d '\r')
+          if [[ -z "${PUBSPEC_VER}" ]]; then
+            echo "::error::无法从 pubspec.yaml 解析 version 字段"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "${VERSION}" != "${PUBSPEC_VER}" ]]; then
+              echo "::error::Git Tag (${VERSION}) 与 pubspec.yaml (${PUBSPEC_VER}) 版本号不一致，请先更新 pubspec.yaml 后再打 Tag！"
+              exit 1
+            fi
+            IS_TAG="true"
+          else
+            RAW_VER="${INPUT_VERSION:-${PUBSPEC_VER}}"
+            VERSION="${RAW_VER#v}"
+            TAG="v${VERSION}"
+            IS_TAG="false"
+          fi
+
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "Resolved tag=${TAG}, version=${VERSION}, is_tag=${IS_TAG}, is_prerelease=${IS_PRERELEASE}"
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "is_tag=${IS_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          flutter build windows --release `
+            --build-name="$($env:VERSION)" `
+            --dart-define="APP_VERSION=$($env:VERSION)"
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive `
+            -Path "build\windows\x64\runner\Release\*" `
+            -DestinationPath "dist\MyuneMusic_v$($env:VERSION)_windows-x64.zip" `
+            -Force
+
+      - name: Build Inno Setup Installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$($env:VERSION)" "build_setup.iss"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          Copy-Item "output_setup\MyuneMusic_v$($env:VERSION)_setup_windows-x64.exe" "dist\" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev \
+            libayatana-appindicator3-dev \
+            libkeybinder-3.0-dev \
+            python3-pil
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          flutter build linux --release \
+            --build-name="$VERSION" \
+            --dart-define="APP_VERSION=$VERSION"
+
+      - name: Package tar.xz
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist
+          tar -cJf "dist/MyuneMusic_v${VERSION}_linux-x64.tar.xz" -C build/linux/x64/release bundle
+
+      - name: Prepare desktop entry and hicolor icons
+        run: |
+          sed -i 's/\r$//' packaging/linux/com.example.myune_music.desktop
+          python3 - <<'EOF'
+          from pathlib import Path
+          from PIL import Image
+
+          src = Path("assets/images/icon/logo.png")
+          with Image.open(src) as img:
+              img = img.convert("RGBA")
+              for size in (256, 512):
+                  out_dir = Path(f"build/packaging/icons/{size}x{size}")
+                  out_dir.mkdir(parents=True, exist_ok=True)
+                  resized = img.resize((size, size), Image.Resampling.LANCZOS)
+                  resized.save(out_dir / "myune_music.png", format="PNG")
+          EOF
+
+      - name: Install nFPM
+        run: |
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update
+          sudo apt-get install -y nfpm
+          nfpm --version
+
+      - name: Package deb and rpm
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          nfpm package -f packaging/linux/nfpm.yaml -p deb --target "dist/MyuneMusic_v${VERSION}_linux-x64.deb"
+          nfpm package -f packaging/linux/nfpm.yaml -p rpm --target "dist/MyuneMusic_v${VERSION}_linux-x64.rpm"
+          dpkg-deb --info "dist/MyuneMusic_v${VERSION}_linux-x64.deb"
+          dpkg-deb --contents "dist/MyuneMusic_v${VERSION}_linux-x64.deb" | head -n 40
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build-windows, build-linux]
+    if: needs.prepare.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create Draft Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.version }}
+          draft: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
