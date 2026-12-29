@@ -8,15 +8,7 @@ import '../volume_control_state.dart';
 import '../balance_rate_control.dart';
 import '../play_pause_button.dart';
 import '../play_mode_button.dart';
-
-// 格式化时间函数
-String _formatDuration(Duration duration) {
-  if (duration == Duration.zero) return '00:00';
-  String twoDigits(int n) => n.toString().padLeft(2, '0');
-  final minutes = twoDigits(duration.inMinutes.remainder(60));
-  final seconds = twoDigits(duration.inSeconds.remainder(60));
-  return "$minutes:$seconds";
-}
+import '../../utils/duration_formatter.dart';
 
 class Playbar extends StatefulWidget {
   const Playbar({super.key});
@@ -78,9 +70,10 @@ class _PlaybarState extends State<Playbar> {
               builder: (context, totalDurationSnapshot) {
                 final totalDuration =
                     totalDurationSnapshot.data ?? Duration.zero;
+                final showHours = totalDuration.inHours > 0;
                 return RepaintBoundary(
                   child: Text(
-                    '${_formatDuration(currentPosition)} / ${_formatDuration(totalDuration)}',
+                    '${formatDuration(currentPosition, forceHours: showHours)} / ${formatDuration(totalDuration, forceHours: showHours)}',
                     style: TextStyle(
                       color: onBarColor.withValues(alpha: 0.7),
                       fontSize: 12 * scale,
@@ -126,13 +119,13 @@ class _PlaybarState extends State<Playbar> {
                 min: 0.0,
                 max: 1.0,
                 label: _isDraggingSlider
-                    ? _formatDuration(
+                    ? formatDuration(
                         Duration(
                           milliseconds:
-                              (player.state.duration.inMilliseconds *
-                                      sliderValue)
+                              (totalDuration.inMilliseconds * sliderValue)
                                   .round(),
                         ),
+                        forceHours: totalDuration.inHours > 0,
                       )
                     : null,
                 onChanged: (double newValue) {
@@ -329,9 +322,10 @@ class _PortraitPlaybarState extends State<PortraitPlaybar> {
                 builder: (context, totalDurationSnapshot) {
                   final totalDuration =
                       totalDurationSnapshot.data ?? Duration.zero;
+                  final showHours = totalDuration.inHours > 0;
                   return RepaintBoundary(
                     child: Text(
-                      '${_formatDuration(currentPosition)} / ${_formatDuration(totalDuration)}',
+                      '${formatDuration(currentPosition, forceHours: showHours)} / ${formatDuration(totalDuration, forceHours: showHours)}',
                       style: TextStyle(
                         color: onBarColor.withValues(alpha: 0.7),
                         fontSize: 12 * scale,
@@ -379,13 +373,13 @@ class _PortraitPlaybarState extends State<PortraitPlaybar> {
                   min: 0.0,
                   max: 1.0,
                   label: _isDraggingSlider
-                      ? _formatDuration(
+                      ? formatDuration(
                           Duration(
                             milliseconds:
-                                (player.state.duration.inMilliseconds *
-                                        sliderValue)
+                                (totalDuration.inMilliseconds * sliderValue)
                                     .round(),
                           ),
+                          forceHours: totalDuration.inHours > 0,
                         )
                       : null,
                   onChanged: (double newValue) {

@@ -17,6 +17,7 @@ import '../../services/notification_service.dart';
 import '../../widgets/custom_background_layer.dart';
 import '../../widgets/locate_playing_song_button.dart';
 import '../../widgets/song_cover.dart';
+import '../../utils/duration_formatter.dart';
 import '../../utils/scroll_to_index.dart';
 
 enum ManagementMode { manual, folder }
@@ -2563,7 +2564,10 @@ class _SongTileWidgetState extends State<SongTileWidget>
                       ] else ...[
                         if (widget.song.duration != null)
                           Text(
-                            '${widget.song.duration!.inMinutes}:${(widget.song.duration!.inSeconds % 60).toString().padLeft(2, '0')}',
+                            formatDuration(
+                              widget.song.duration!,
+                              padMinutesWhenUnderHour: false,
+                            ),
                           ),
                       ],
                     ],

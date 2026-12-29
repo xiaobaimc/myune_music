@@ -10,16 +10,8 @@ import 'balance_rate_control.dart';
 import 'play_pause_button.dart';
 import 'play_mode_button.dart';
 import '../page/setting/settings_provider.dart';
+import '../utils/duration_formatter.dart';
 import '../utils/pixel_snap.dart';
-
-// 格式化时间函数
-String _formatDuration(Duration duration) {
-  if (duration == Duration.zero) return '00:00';
-  String twoDigits(int n) => n.toString().padLeft(2, '0');
-  final minutes = twoDigits(duration.inMinutes.remainder(60));
-  final seconds = twoDigits(duration.inSeconds.remainder(60));
-  return "$minutes:$seconds";
-}
 
 class Playbar extends StatefulWidget {
   final bool disableTap;
@@ -229,13 +221,14 @@ class _PlaybarState extends State<Playbar> {
                         min: 0.0,
                         max: 1.0,
                         label: _isDraggingSlider
-                            ? _formatDuration(
+                            ? formatDuration(
                                 Duration(
                                   milliseconds:
-                                      (player.state.duration.inMilliseconds *
+                                      (totalDuration.inMilliseconds *
                                               sliderValue)
                                           .round(),
                                 ),
+                                forceHours: totalDuration.inHours > 0,
                               )
                             : null,
                         onChanged: (double newValue) {
@@ -328,35 +321,44 @@ class _PlaybarState extends State<Playbar> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: <Widget>[
                 // 播放时间显示 (当前时间 / 总时长)
-                StreamBuilder<Duration?>(
-                  stream: positionStream, // 复用节流后的位置流
-                  initialData:
-                      playlistNotifier.currentPosition, // 使用 Notifier 中的同步数据
-                  builder: (context, positionSnapshot) {
-                    final currentPosition =
-                        positionSnapshot.data ?? Duration.zero;
-                    return StreamBuilder<Duration?>(
-                      stream: player.stream.duration, // 监听总时长
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: StreamBuilder<Duration?>(
+                      stream: positionStream, // 复用节流后的位置流
                       initialData:
-                          playlistNotifier.totalDuration, // 使用 Notifier 中的同步数据
-                      builder: (context, totalDurationSnapshot) {
-                        final totalDuration =
-                            totalDurationSnapshot.data ?? Duration.zero;
-                        return RepaintBoundary(
-                          child: Text(
-                            '${_formatDuration(currentPosition)} / ${_formatDuration(totalDuration)}',
-                            style: TextStyle(
-                              color: onBarColor.withValues(alpha: 0.7),
-                              fontSize: 12,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
+                          playlistNotifier.currentPosition, // 使用 Notifier 中的同步数据
+                      builder: (context, positionSnapshot) {
+                        final currentPosition =
+                            positionSnapshot.data ?? Duration.zero;
+                        return StreamBuilder<Duration?>(
+                          stream: player.stream.duration, // 监听总时长
+                          initialData:
+                              playlistNotifier.totalDuration, // 使用 Notifier 中的同步数据
+                          builder: (context, totalDurationSnapshot) {
+                            final totalDuration =
+                                totalDurationSnapshot.data ?? Duration.zero;
+                            final showHours = totalDuration.inHours > 0;
+                            return RepaintBoundary(
+                              child: Text(
+                                '${formatDuration(currentPosition, forceHours: showHours)} / ${formatDuration(totalDuration, forceHours: showHours)}',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(
+                                  color: onBarColor.withValues(alpha: 0.7),
+                                  fontSize: 12,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
                         );
                       },
-                    );
-                  },
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 8),
                 // 随机播放/列表循环按钮 (根据 playMode 动态更新)

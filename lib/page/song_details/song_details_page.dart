@@ -7,6 +7,7 @@ import '../playlist/playlist_models.dart';
 import '../statistics_page/statistics_manager.dart';
 import '../../services/notification_service.dart';
 import '../setting/settings_provider.dart';
+import '../../utils/duration_formatter.dart';
 import '../../widgets/custom_background_layer.dart';
 
 class SongDetailsPage extends StatelessWidget {
@@ -197,9 +198,7 @@ class SongDetailsPage extends StatelessWidget {
 
   String _formatDuration(Duration? duration) {
     if (duration == null) return '未知';
-    final minutes = duration.inMinutes;
-    final seconds = duration.inSeconds % 60;
-    return '$minutes:${seconds.toString().padLeft(2, '0')}';
+    return formatDuration(duration, padMinutesWhenUnderHour: false);
   }
 
   String _formatDate(DateTime? date) {
