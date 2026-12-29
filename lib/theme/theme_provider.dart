@@ -1,7 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:system_fonts/system_fonts.dart';
 import 'package:flutter/foundation.dart';
+
+import '../services/font_service.dart';
 
 class ThemeProvider with ChangeNotifier {
   static const TextStyle defaultStyle = TextStyle(fontWeight: FontWeight.w400);
@@ -239,10 +240,12 @@ class ThemeProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> loadCurrentFont(SystemFonts systemFonts) async {
+  Future<void> loadCurrentFont() async {
     if (_currentFontFamily != 'Misans') {
-      await systemFonts.loadFont(_currentFontFamily);
-      notifyListeners();
+      final loaded = await FontService().loadFontByKey(_currentFontFamily);
+      if (loaded) {
+        notifyListeners();
+      }
     }
   }
 }

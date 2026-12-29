@@ -117,7 +117,8 @@ class _FontSelectorDialogState extends State<FontSelectorDialog> {
       } else {
         _filteredFonts = _allFonts.where((f) {
           return f.displayName.toLowerCase().contains(query) ||
-              f.fileName.toLowerCase().contains(query);
+              f.fileName.toLowerCase().contains(query) ||
+              f.fontFamily.toLowerCase().contains(query);
         }).toList();
       }
     });

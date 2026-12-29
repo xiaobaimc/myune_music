@@ -39,7 +39,6 @@ dependencies:
   file_picker: ^13.4.0
   uuid: ^4.5.1
   path: ^1.9.1
-  system_fonts: ^1.0.1
   colorgram: ^2.0.0
   http: ^1.4.0
   window_manager: ^0.7.1

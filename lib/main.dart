@@ -17,7 +17,6 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
-import 'package:system_fonts/system_fonts.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:mpv_audio_kit/mpv_audio_kit.dart';
 import 'package:rxdart/rxdart.dart';
@@ -180,8 +179,7 @@ void main() async {
     FlutterError.dumpErrorToConsole(details);
   };
 
-  final systemFonts = SystemFonts();
-  await themeProvider.loadCurrentFont(systemFonts);
+  await themeProvider.loadCurrentFont();
 }
 
 class MyApp extends StatefulWidget {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -6,11 +7,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:system_fonts/system_fonts.dart';
+
+/// 用于测试注入的 fc-list 执行回调。
+typedef FcListRunner = Future<String?> Function();
+
+/// 用于测试注入的动态字体加载回调。
+typedef FontLoaderCallback =
+    Future<void> Function(String fontFamily, Uint8List bytes);
 
 /// 字体元数据类，用于存储单个字体的基本信息
 class FontMeta {
-  /// 字体文件名
+  /// 运行时字体标识（传递给 ThemeData / TextStyle.fontFamily 与持久化存储）
+  /// - Windows / macOS / 目录扫描回退：字体文件名（TTC 多子字体带 `_idx` 后缀）
+  /// - Linux Fontconfig：Fontconfig 规范字体族名（如 `Noto Sans CJK SC`）
   final String fileName;
 
   /// 字体家族名称
@@ -22,56 +31,103 @@ class FontMeta {
   /// 字体文件在系统中的完整路径
   final String filePath;
 
+  /// 是否由系统字体管理器（如 Linux Fontconfig）原生解析，无需通过 FontLoader 加载
+  final bool isSystemResolved;
+
   /// 标记字体是否已被加载到内存中
   bool isLoaded;
 
   /// 创建一个字体元数据实例
-  ///
-  /// [fileName] 字体文件名
-  /// [fontFamily] 字体家族名称
-  /// [displayName] 显示名称
-  /// [filePath] 字体文件路径
-  /// [isLoaded] 是否已加载，默认false
   FontMeta({
     required this.fileName,
     required this.fontFamily,
     required this.displayName,
     required this.filePath,
-    this.isLoaded = false,
-  });
+    this.isSystemResolved = false,
+    bool? isLoaded,
+  }) : isLoaded = isLoaded ?? isSystemResolved;
 
-  /// 将字体元数据转换为JSON格式，用于缓存
+  /// 将字体元数据转换为 JSON 格式，用于缓存
   Map<String, dynamic> toJson() => {
     'fileName': fileName,
     'fontFamily': fontFamily,
     'displayName': displayName,
     'filePath': filePath,
+    'isSystemResolved': isSystemResolved,
   };
 
-  /// 将JSON对象转换回FontMeta实例，用于从缓存恢复
-  factory FontMeta.fromJson(Map<String, dynamic> json) => FontMeta(
-    fileName: json['fileName'] as String,
-    fontFamily: json['fontFamily'] as String,
-    displayName: json['displayName'] as String,
-    filePath: json['filePath'] as String,
-  );
+  /// 将 JSON 对象转换回 FontMeta 实例，用于从缓存恢复
+  factory FontMeta.fromJson(Map<String, dynamic> json) {
+    final isSystemResolved = json['isSystemResolved'] as bool? ?? false;
+    return FontMeta(
+      fileName: json['fileName'] as String,
+      fontFamily: json['fontFamily'] as String,
+      displayName: json['displayName'] as String,
+      filePath: json['filePath'] as String,
+      isSystemResolved: isSystemResolved,
+      isLoaded: isSystemResolved,
+    );
+  }
+}
+
+class _FcFamilyCandidate {
+  String filePath;
+  String localizedZh;
+  double weightDist;
+  double slantDist;
+
+  _FcFamilyCandidate({
+    required this.filePath,
+    required this.localizedZh,
+    required this.weightDist,
+    required this.slantDist,
+  });
+
+  bool isBetterThan(_FcFamilyCandidate other) {
+    if (weightDist != other.weightDist) return weightDist < other.weightDist;
+    if (slantDist != other.slantDist) return slantDist < other.slantDist;
+    if (localizedZh.isNotEmpty != other.localizedZh.isNotEmpty) {
+      return localizedZh.isNotEmpty;
+    }
+    return filePath.compareTo(other.filePath) < 0;
+  }
 }
 
 /// 字体服务类，负责系统字体的扫描、加载和管理
 ///
 /// 采用单例模式设计，通过 [FontService()] 获取实例
 /// 主要功能包括：
-/// - 扫描系统字体目录获取可用字体
-/// - 加载字体到Flutter应用程序
-/// - 缓存字体元数据以加快下次启动
-/// - 解析字体文件获取字体家族名称
+/// - Linux 优先通过 Fontconfig（`fc-list`）枚举系统字体族并交由引擎原生渲染
+/// - Windows / macOS 及 Linux 无 `fc-list` 时安全递归扫描系统字体目录
+/// - 统一通过 `FontLoader` 按需加载文件型字体（支持 `.ttf`/`.otf`/`.ttc`/`.otc`）
+/// - 缓存字体元数据以加快下次启动与恢复已选字体
 class FontService {
   /// 单例模式：私有构造函数
   static final FontService _instance = FontService._();
 
-  /// 获取FontService单例实例
+  /// 获取 FontService 单例实例
   factory FontService() => _instance;
-  FontService._();
+
+  FontService._()
+    : _isLinuxOverride = null,
+      _fcListRunner = null,
+      _fontDirectoriesOverride = null,
+      _fontLoaderCallback = null,
+      _validateFcListFileExists = true;
+
+  /// 测试专用构造函数，用于隔离平台与外部进程依赖
+  @visibleForTesting
+  FontService.forTesting({
+    bool? isLinux,
+    FcListRunner? fcListRunner,
+    List<String>? fontDirectories,
+    FontLoaderCallback? fontLoaderCallback,
+    bool validateFcListFileExists = false,
+  }) : _isLinuxOverride = isLinux,
+       _fcListRunner = fcListRunner,
+       _fontDirectoriesOverride = fontDirectories,
+       _fontLoaderCallback = fontLoaderCallback,
+       _validateFcListFileExists = validateFcListFileExists;
 
   /// 缓存键名，用于存储字体元数据
   static const _cacheKey = 'font_meta_cache';
@@ -80,28 +136,76 @@ class FontService {
   static const _cacheVersionKey = 'font_meta_cache_version';
 
   /// 当前缓存版本号，用于缓存失效管理
-  /// v4: displayName 新增字重后缀(如"微软雅黑 (Bold)")
-  static const _cacheVersion = 4;
+  /// v5: 移除 system_fonts，支持递归扫描及 Linux fontconfig 字体族识别
+  static const _cacheVersion = 5;
 
-  /// 系统字体库实例，用于访问系统字体
-  final SystemFonts _systemFonts = SystemFonts();
+  /// 默认字体的运行时标识
+  static const String _defaultFontKey = 'Misans';
 
-  /// 存储已扫描字体的映射表，键为文件名
+  /// 每批处理的字体数量，用于分批解析字体避免阻塞
+  static const int _batchSize = 8;
+
+  /// 递归扫描最大目录深度
+  static const int _defaultMaxScanDepth = 16;
+
+  /// 单个字体文件允许加载的最大体积（100MB）
+  static const int _maxFontFileSizeBytes = 100 * 1024 * 1024;
+
+  /// Linux `fc-list` 命令超时时间
+  static const Duration _fcListTimeout = Duration(seconds: 10);
+
+  /// `fc-list` 输出格式：使用控制字符分隔，避免字体名包含空格、逗号或冒号时产生歧义
+  static const String _fcListFormat =
+      r'%{file}\t%{weight}\t%{slant}\t%{fontformat}\t%{[]family,familylang{%{family}\v%{familylang}\f}}\n';
+
+  static const List<String> _fcListArgs = [
+    '-f',
+    _fcListFormat,
+    ':scalable=true',
+    'file',
+    'weight',
+    'slant',
+    'fontformat',
+    'family',
+    'familylang',
+  ];
+
+  static const Set<String> _supportedFontExtensions = {
+    '.ttf',
+    '.otf',
+    '.ttc',
+    '.otc',
+  };
+
+  static const Set<String> _fontCollectionExtensions = {'.ttc', '.otc'};
+
+  final bool? _isLinuxOverride;
+  final FcListRunner? _fcListRunner;
+  final List<String>? _fontDirectoriesOverride;
+  final FontLoaderCallback? _fontLoaderCallback;
+  final bool _validateFcListFileExists;
+
+  /// 存储已扫描字体的映射表，键为运行时字体标识（fileName）
   final Map<String, FontMeta> _fonts = {};
+
+  /// 已在本次进程中完成加载的字体标识集合
+  final Set<String> _loadedFontKeys = {};
 
   /// 标记是否已完成字体扫描
   bool _scanned = false;
 
-  /// 每批处理的字体数量，用于分批加载字体避免性能问题
-  static const int _batchSize = 8;
+  /// 进行中的扫描任务，用于合并并发扫描调用
+  Future<List<FontMeta>>? _scanFuture;
+
+  /// 扫描代次，用于防止 rescan() 之后被旧的异步扫描结果覆盖
+  int _scanGeneration = 0;
+
+  bool get _isLinux => _isLinuxOverride ?? Platform.isLinux;
 
   /// 返回只读的所有已扫描字体映射表
   Map<String, FontMeta> get fonts => Map.unmodifiable(_fonts);
 
-  /// 默认字体的运行时标识。
-  static const String _defaultFontKey = 'Misans';
-
-  /// 默认字体的元数据，包含MiSans字体的信息
+  /// 默认字体的元数据，包含 MiSans 字体的信息
   late final FontMeta defaultFontMeta = FontMeta(
     fileName: _defaultFontKey,
     fontFamily: _defaultFontKey,
@@ -110,10 +214,21 @@ class FontService {
     isLoaded: true,
   );
 
+  /// 判断路径是否为支持的字体文件后缀（大小写不敏感）
+  @visibleForTesting
+  static bool isSupportedFontFile(String filePath) {
+    return _supportedFontExtensions.contains(
+      p.extension(filePath).toLowerCase(),
+    );
+  }
+
+  static bool _isFontCollectionFile(String filePath) {
+    return _fontCollectionExtensions.contains(
+      p.extension(filePath).toLowerCase(),
+    );
+  }
+
   /// 清除所有缓存的字体元数据
-  ///
-  /// 移除 SharedPreferences 中存储的字体缓存，
-  /// 下次扫描时会重新获取系统字体信息
   Future<void> clearCache() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -124,103 +239,568 @@ class FontService {
 
   /// 重新扫描系统字体
   ///
-  /// 清空现有字体数据并重置扫描状态，
-  /// 强制重新获取系统字体列表，同时清除缓存
+  /// 清空现有字体数据并重置扫描状态，强制重新获取系统字体列表，同时清除缓存
   Future<void> rescan() async {
+    _scanGeneration++;
+    _scanFuture = null;
     _fonts.clear();
     _scanned = false;
-    _systemFonts.rescan();
     await clearCache();
   }
 
-  /// 根据字体名解析显示名称
+  /// 根据字体标识解析显示名称
   ///
-  /// 先从已扫描的字体映射表中查找，找不到则返回原始字体名
+  /// 先检查默认字体与已扫描的字体映射表，找不到则返回原始标识
   String resolveDisplayName(String systemFontName) {
+    if (systemFontName == _defaultFontKey) {
+      return defaultFontMeta.displayName;
+    }
     final meta = _fonts[systemFontName];
     return meta?.displayName ?? systemFontName;
   }
 
   /// 扫描系统字体并返回字体元数据列表
   ///
-  /// 首次调用时会执行完整的字体扫描流程：
-  /// 1. 尝试从缓存加载已保存的字体信息
-  /// 2. 验证缓存中的字体文件是否仍然存在
-  /// 3. 检测新增的字体文件并读取其元数据
-  /// 4. 分批处理新增字体文件，避免内存溢出
-  /// 5. 保存新的缓存数据
-  ///
-  /// 后续调用直接返回已缓存的数据
-  Future<List<FontMeta>> scanFonts() async {
-    if (_scanned) return _fonts.values.toList();
+  /// - Linux：优先使用 Fontconfig（`fc-list`）发现字体族；失败或为空时自动回退到递归目录扫描
+  /// - Windows / macOS：递归扫描系统与用户字体目录，结合 SharedPreferences 缓存增量解析
+  Future<List<FontMeta>> scanFonts() {
+    if (_scanned) return Future.value(_fonts.values.toList());
+    return _scanFuture ??= _performScan();
+  }
 
-    final cached = await _loadCache();
-    if (cached != null) {
-      final currentFiles = await _collectFontFiles();
-
-      final validCached = <String, FontMeta>{};
-      final results = await Future.wait(
-        cached.entries.map((entry) async {
-          final meta = entry.value;
-          if (meta.filePath.isEmpty || await File(meta.filePath).exists()) {
-            return entry;
+  Future<List<FontMeta>> _performScan() async {
+    final generation = _scanGeneration;
+    try {
+      if (_isLinux) {
+        final fcFonts = await _scanLinuxFontconfigFonts();
+        if (fcFonts != null && fcFonts.isNotEmpty) {
+          if (generation != _scanGeneration) {
+            return _fonts.values.toList();
           }
-          return null;
-        }),
-      );
-      validCached.addEntries(results.whereType<MapEntry<String, FontMeta>>());
-
-      final newFonts = <String, String>{};
-      for (final entry in currentFiles.entries) {
-        if (!validCached.containsKey(entry.key)) {
-          newFonts[entry.key] = entry.value;
+          _fonts
+            ..clear()
+            ..addAll(fcFonts);
+          _scanned = true;
+          await _saveCache();
+          return _fonts.values.toList();
         }
       }
 
-      if (newFonts.isEmpty && validCached.length == cached.length) {
-        _fonts.addAll(validCached);
-        _scanned = true;
+      final cached = await _loadCache();
+      if (generation != _scanGeneration) {
         return _fonts.values.toList();
       }
 
-      _fonts.addAll(validCached);
-      await _processFontBatch(newFonts.entries.toList());
+      final currentFiles = await _collectFontFiles();
+      if (generation != _scanGeneration) {
+        return _fonts.values.toList();
+      }
 
+      if (cached != null) {
+        final validCached = <String, FontMeta>{};
+        final results = await Future.wait(
+          cached.entries.map((entry) async {
+            final meta = entry.value;
+            // 若从 Linux fontconfig 模式回退到目录扫描，丢弃旧的 isSystemResolved 缓存项
+            if (meta.isSystemResolved) return null;
+            if (meta.filePath.isEmpty || await File(meta.filePath).exists()) {
+              if (_loadedFontKeys.contains(meta.fileName)) {
+                meta.isLoaded = true;
+              }
+              return entry;
+            }
+            return null;
+          }),
+        );
+        if (generation != _scanGeneration) {
+          return _fonts.values.toList();
+        }
+        validCached.addEntries(results.whereType<MapEntry<String, FontMeta>>());
+
+        final cachedPaths = validCached.values.map((m) => m.filePath).toSet();
+        final newFonts = <String, String>{};
+        for (final entry in currentFiles.entries) {
+          if (!validCached.containsKey(entry.key) &&
+              !cachedPaths.contains(entry.value)) {
+            newFonts[entry.key] = entry.value;
+          }
+        }
+
+        if (newFonts.isEmpty && validCached.length == cached.length) {
+          _fonts
+            ..clear()
+            ..addAll(validCached);
+          _scanned = true;
+          return _fonts.values.toList();
+        }
+
+        final scannedFonts = <String, FontMeta>{...validCached};
+        await _processFontBatch(newFonts.entries.toList(), scannedFonts);
+        if (generation != _scanGeneration) {
+          return _fonts.values.toList();
+        }
+
+        _fonts
+          ..clear()
+          ..addAll(scannedFonts);
+        _scanned = true;
+        await _saveCache();
+        return _fonts.values.toList();
+      }
+
+      final scannedFonts = <String, FontMeta>{};
+      await _processFontBatch(currentFiles.entries.toList(), scannedFonts);
+      if (generation != _scanGeneration) {
+        return _fonts.values.toList();
+      }
+
+      _fonts
+        ..clear()
+        ..addAll(scannedFonts);
       _scanned = true;
       await _saveCache();
       return _fonts.values.toList();
-    }
-
-    final allEntries = await _collectFontFiles();
-    await _processFontBatch(allEntries.entries.toList());
-
-    _scanned = true;
-    await _saveCache();
-    return _fonts.values.toList();
-  }
-
-  /// 收集所有字体文件路径
-  ///
-  /// 合并系统字体映射和 TTC 字体文件路径
-  Future<Map<String, String>> _collectFontFiles() async {
-    final fontMap = _systemFonts.getFontMap();
-    final ttcPaths = await _scanTtcFiles();
-
-    final files = <String, String>{...fontMap};
-    for (final ttcPath in ttcPaths) {
-      final fileName = p.basenameWithoutExtension(ttcPath);
-      if (!files.containsKey(fileName)) {
-        files[fileName] = ttcPath;
+    } finally {
+      if (generation == _scanGeneration) {
+        _scanFuture = null;
       }
     }
+  }
+
+  /// 按运行时字体标识按需加载字体（用于应用启动恢复上次保存的字体）
+  ///
+  /// 返回 `true` 表示实际通过 `FontLoader` 动态加载了新字体；
+  /// 返回 `false` 表示无需动态加载（默认字体、已加载、系统 Fontconfig 原生解析或字体不存在）。
+  Future<bool> loadFontByKey(String fontKey) async {
+    if (fontKey.isEmpty ||
+        fontKey == _defaultFontKey ||
+        _loadedFontKeys.contains(fontKey)) {
+      return false;
+    }
+
+    final inMemory = _fonts[fontKey];
+    if (inMemory != null) {
+      if (inMemory.isSystemResolved) {
+        inMemory.isLoaded = true;
+        _loadedFontKeys.add(fontKey);
+        return false;
+      }
+      final wasLoaded = inMemory.isLoaded;
+      await loadFont(inMemory);
+      return !wasLoaded && inMemory.isLoaded;
+    }
+
+    // 优先尝试从缓存中命中单个字体，避免启动时全量扫描全部系统字体
+    final cached = await _loadCache();
+    final cachedMeta = cached?[fontKey];
+    if (cachedMeta != null) {
+      if (cachedMeta.isSystemResolved) {
+        _loadedFontKeys.add(fontKey);
+        return false;
+      }
+      if (cachedMeta.filePath.isNotEmpty &&
+          await File(cachedMeta.filePath).exists()) {
+        await loadFont(cachedMeta);
+        return cachedMeta.isLoaded;
+      }
+    }
+
+    // 缓存未命中或文件已移动时执行一次完整扫描再查找
+    await scanFonts();
+    final scannedMeta = _fonts[fontKey];
+    if (scannedMeta == null) return false;
+    if (scannedMeta.isSystemResolved) {
+      scannedMeta.isLoaded = true;
+      _loadedFontKeys.add(fontKey);
+      return false;
+    }
+    final wasLoaded = scannedMeta.isLoaded;
+    await loadFont(scannedMeta);
+    return !wasLoaded && scannedMeta.isLoaded;
+  }
+
+  /// 加载指定的字体到 Flutter 应用程序
+  ///
+  /// - 系统原生解析的字体（如 Linux Fontconfig）：直接标记为已加载，不经过 `FontLoader`
+  /// - 文件型字体（`.ttf`/`.otf`/`.ttc`/`.otc`）：读取字节流并通过 `FontLoader` 加载
+  Future<void> loadFont(FontMeta meta) async {
+    if (meta.fileName == _defaultFontKey || meta.isLoaded) return;
+
+    if (meta.isSystemResolved) {
+      meta.isLoaded = true;
+      _loadedFontKeys.add(meta.fileName);
+      return;
+    }
+
+    if (meta.filePath.isEmpty) {
+      meta.isLoaded = false;
+      return;
+    }
+
+    try {
+      final file = File(meta.filePath);
+      if (!await file.exists()) {
+        meta.isLoaded = false;
+        return;
+      }
+
+      final fileSize = await file.length();
+      if (fileSize > _maxFontFileSizeBytes) {
+        debugPrint(
+          'Font file too large: ${meta.fileName} (${fileSize ~/ (1024 * 1024)}MB)',
+        );
+        meta.isLoaded = false;
+        return;
+      }
+
+      final bytes = await file.readAsBytes();
+      await _loadFontBytes(meta.fileName, bytes);
+      meta.isLoaded = true;
+      _loadedFontKeys.add(meta.fileName);
+    } catch (e) {
+      debugPrint('Failed to load font ${meta.fileName}: $e');
+      meta.isLoaded = false;
+    }
+  }
+
+  Future<void> _loadFontBytes(String fontFamily, Uint8List bytes) async {
+    if (_fontLoaderCallback != null) {
+      await _fontLoaderCallback(fontFamily, bytes);
+      return;
+    }
+    final loader = FontLoader(fontFamily)
+      ..addFont(
+        Future.value(
+          ByteData.view(bytes.buffer, bytes.offsetInBytes, bytes.lengthInBytes),
+        ),
+      );
+    await loader.load();
+  }
+
+  /// 通过 Linux Fontconfig（`fc-list`）枚举已安装的可缩放字体族
+  Future<Map<String, FontMeta>?> _scanLinuxFontconfigFonts() async {
+    final output = await _runFcList();
+    if (output == null || output.isEmpty) return null;
+
+    final parsed = parseFcListOutput(output);
+    if (parsed.isEmpty) return null;
+
+    if (!_validateFcListFileExists) {
+      return parsed;
+    }
+
+    final verified = await Future.wait(
+      parsed.entries.map((entry) async {
+        final path = entry.value.filePath;
+        if (path.isEmpty) return null;
+        try {
+          return await File(path).exists() ? entry : null;
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+
+    final existing = <String, FontMeta>{};
+    existing.addEntries(verified.whereType<MapEntry<String, FontMeta>>());
+    return existing.isEmpty ? null : existing;
+  }
+
+  Future<String?> _runFcList() async {
+    if (_fcListRunner != null) {
+      try {
+        return await _fcListRunner();
+      } catch (e) {
+        debugPrint('fc-list runner failed: $e');
+        return null;
+      }
+    }
+
+    Process? process;
+    try {
+      process = await Process.start('fc-list', _fcListArgs);
+      final stdoutFuture = process.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      // 同步排空 stderr，防止子进程因 stderr 缓冲区满而阻塞
+      final stderrFuture = process.stderr.drain<void>();
+      final exitCodeFuture = process.exitCode;
+
+      final results = await Future.wait<dynamic>([
+        stdoutFuture,
+        stderrFuture,
+        exitCodeFuture,
+      ]).timeout(_fcListTimeout);
+
+      final exitCode = results[2] as int;
+      if (exitCode != 0) {
+        debugPrint('fc-list exited with code $exitCode');
+        return null;
+      }
+      return results[0] as String;
+    } on TimeoutException {
+      debugPrint('fc-list timed out after ${_fcListTimeout.inSeconds}s');
+      process?.kill(ProcessSignal.sigkill);
+      return null;
+    } catch (e) {
+      debugPrint('Failed to execute fc-list: $e');
+      process?.kill();
+      return null;
+    }
+  }
+
+  /// 解析 `fc-list` 输出并按规范字体族去重生成 [FontMeta] 映射
+  @visibleForTesting
+  static Map<String, FontMeta> parseFcListOutput(String output) {
+    final candidates = <String, _FcFamilyCandidate>{};
+
+    for (final rawLine in output.split('\n')) {
+      final line = rawLine.endsWith('\r')
+          ? rawLine.substring(0, rawLine.length - 1)
+          : rawLine;
+      if (line.isEmpty) continue;
+
+      final parts = line.split('\t');
+      if (parts.length < 5) continue;
+
+      final filePath = parts[0].trim();
+      final weightRaw = parts[1].trim();
+      final slantRaw = parts[2].trim();
+      final fontFormat = parts[3].trim();
+      final familiesRaw = parts.sublist(4).join('\t');
+
+      if (filePath.isEmpty || familiesRaw.isEmpty) continue;
+      if (!_isSupportedFcFormat(fontFormat, filePath)) continue;
+
+      final entries = <({String name, String lang})>[];
+      for (final chunk in familiesRaw.split('\f')) {
+        if (chunk.isEmpty) continue;
+        final sepIndex = chunk.indexOf('\v');
+        final rawName = sepIndex >= 0 ? chunk.substring(0, sepIndex) : chunk;
+        final rawLang = sepIndex >= 0 ? chunk.substring(sepIndex + 1) : '';
+        final name = rawName.trim();
+        if (name.isEmpty) continue;
+        final lang = rawLang.trim().toLowerCase().replaceAll('_', '-');
+        entries.add((name: name, lang: lang));
+      }
+      if (entries.isEmpty) continue;
+
+      var canonicalFamily = '';
+      var zhCnName = '';
+      var zhFallbackName = '';
+
+      for (final entry in entries) {
+        if (canonicalFamily.isEmpty &&
+            (entry.lang == 'en' || entry.lang.startsWith('en-'))) {
+          canonicalFamily = entry.name;
+        }
+        if (zhCnName.isEmpty && _isSimplifiedChineseLang(entry.lang)) {
+          zhCnName = entry.name;
+        } else if (zhFallbackName.isEmpty && _isChineseLang(entry.lang)) {
+          zhFallbackName = entry.name;
+        }
+      }
+      if (canonicalFamily.isEmpty) {
+        canonicalFamily = entries.first.name;
+      }
+
+      final localizedZh = zhCnName.isNotEmpty ? zhCnName : zhFallbackName;
+      final incoming = _FcFamilyCandidate(
+        filePath: filePath,
+        localizedZh: localizedZh,
+        weightDist: _distanceFromFcTarget(weightRaw, 80.0),
+        slantDist: _distanceFromFcTarget(slantRaw, 0.0),
+      );
+
+      final existing = candidates[canonicalFamily];
+      if (existing == null) {
+        candidates[canonicalFamily] = incoming;
+      } else if (incoming.isBetterThan(existing)) {
+        if (incoming.localizedZh.isEmpty && existing.localizedZh.isNotEmpty) {
+          incoming.localizedZh = existing.localizedZh;
+        }
+        candidates[canonicalFamily] = incoming;
+      } else if (existing.localizedZh.isEmpty &&
+          incoming.localizedZh.isNotEmpty) {
+        existing.localizedZh = incoming.localizedZh;
+      }
+    }
+
+    final result = <String, FontMeta>{};
+    for (final entry in candidates.entries) {
+      final family = entry.key;
+      final candidate = entry.value;
+      final displayName = _buildDisplayName(family, candidate.localizedZh);
+      result[family] = FontMeta(
+        fileName: family,
+        fontFamily: family,
+        displayName: displayName,
+        filePath: candidate.filePath,
+        isSystemResolved: true,
+        isLoaded: true,
+      );
+    }
+    return result;
+  }
+
+  static bool _isSupportedFcFormat(String fontFormat, String filePath) {
+    if (fontFormat.isNotEmpty) {
+      final lower = fontFormat.toLowerCase();
+      return lower == 'truetype' || lower == 'cff' || lower == 'opentype';
+    }
+    return isSupportedFontFile(filePath);
+  }
+
+  static bool _isSimplifiedChineseLang(String lang) {
+    return lang == 'zh-cn' ||
+        lang == 'zh-hans' ||
+        lang.startsWith('zh-hans-') ||
+        lang == 'zh-sg';
+  }
+
+  static bool _isChineseLang(String lang) {
+    return lang == 'zh' || lang.startsWith('zh-');
+  }
+
+  /// 计算 Fontconfig 数值/区间（如 `80`、`[40 200]`）到目标值的最小距离
+  static double _distanceFromFcTarget(String raw, double target) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return 10000.0;
+
+    var best = 10000.0;
+    for (final token in trimmed.split(',')) {
+      final part = token.trim();
+      if (part.isEmpty) continue;
+
+      if (part.startsWith('[') && part.endsWith(']')) {
+        final inner = part.substring(1, part.length - 1).trim();
+        final bounds = inner.split(RegExp(r'\s+'));
+        if (bounds.length >= 2) {
+          final a = double.tryParse(bounds[0]);
+          final b = double.tryParse(bounds[1]);
+          if (a != null && b != null) {
+            final low = min(a, b);
+            final high = max(a, b);
+            final dist = (low <= target && target <= high)
+                ? 0.0
+                : min((low - target).abs(), (high - target).abs());
+            if (dist < best) best = dist;
+          }
+        }
+      } else {
+        final val = double.tryParse(part);
+        if (val != null) {
+          final dist = (val - target).abs();
+          if (dist < best) best = dist;
+        }
+      }
+    }
+    return best;
+  }
+
+  /// 收集所有字体文件路径（递归扫描系统与用户字体目录）
+  Future<Map<String, String>> _collectFontFiles() async {
+    final fontPaths = await scanFontFilesInDirectories(_getFontDirectories());
+    final files = <String, String>{};
+    final collectionPaths = <String>[];
+
+    for (final fontPath in fontPaths) {
+      if (_isFontCollectionFile(fontPath)) {
+        collectionPaths.add(fontPath);
+      } else {
+        final fileName = p.basenameWithoutExtension(fontPath);
+        files[fileName] = fontPath;
+      }
+    }
+
+    for (final collectionPath in collectionPaths) {
+      final fileName = p.basenameWithoutExtension(collectionPath);
+      files.putIfAbsent(fileName, () => collectionPath);
+    }
+
     return files;
+  }
+
+  /// 安全递归扫描目录中的字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`）
+  ///
+  /// - 使用 `resolveSymbolicLinks` 记录已访问的真实目录，避免符号链接环死循环
+  /// - 单个子目录权限受限或坏符号链接将被静默跳过，不影响其他字体发现
+  /// - 限制最大遍历深度，避免异常挂载结构导致过度扫描
+  @visibleForTesting
+  static Future<List<String>> scanFontFilesInDirectories(
+    Iterable<String> directories, {
+    int maxDepth = _defaultMaxScanDepth,
+  }) async {
+    final fontPaths = <String>[];
+    final visitedDirs = <String>{};
+    final queue = <({Directory dir, int depth})>[];
+
+    Future<void> enqueueDirectory(Directory dir, int depth) async {
+      try {
+        if (!await dir.exists()) return;
+        String canonical;
+        try {
+          canonical = await dir.resolveSymbolicLinks();
+        } catch (_) {
+          canonical = p.normalize(dir.absolute.path);
+        }
+        if (visitedDirs.add(canonical)) {
+          queue.add((dir: Directory(canonical), depth: depth));
+        }
+      } catch (_) {}
+    }
+
+    for (final dirPath in directories) {
+      if (dirPath.isEmpty) continue;
+      await enqueueDirectory(Directory(dirPath), 0);
+    }
+
+    var cursor = 0;
+    while (cursor < queue.length) {
+      final current = queue[cursor++];
+      try {
+        await for (final entity in current.dir.list(followLinks: false)) {
+          if (entity is File) {
+            if (isSupportedFontFile(entity.path)) {
+              fontPaths.add(entity.path);
+            }
+          } else if (entity is Directory) {
+            if (current.depth < maxDepth) {
+              await enqueueDirectory(entity, current.depth + 1);
+            }
+          } else if (entity is Link) {
+            try {
+              final targetType = await FileSystemEntity.type(
+                entity.path,
+                followLinks: true,
+              );
+              if (targetType == FileSystemEntityType.file) {
+                if (isSupportedFontFile(entity.path)) {
+                  fontPaths.add(entity.path);
+                }
+              } else if (targetType == FileSystemEntityType.directory &&
+                  current.depth < maxDepth) {
+                await enqueueDirectory(
+                  Directory(entity.path),
+                  current.depth + 1,
+                );
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    return fontPaths;
   }
 
   /// 分批处理字体文件并生成元数据
   ///
-  /// [entries] 字体文件名到路径的映射条目列表
-  /// 对于 TTC 文件，会为每个子字体创建单独的 FontMeta 记录
-  Future<void> _processFontBatch(List<MapEntry<String, String>> entries) async {
+  /// 对于 TTC/OTC 集合文件，会为每个子字体创建单独的 FontMeta 记录
+  Future<void> _processFontBatch(
+    List<MapEntry<String, String>> entries,
+    Map<String, FontMeta> target,
+  ) async {
     for (int i = 0; i < entries.length; i += _batchSize) {
       final end = min(i + _batchSize, entries.length);
       final batch = entries.sublist(i, end);
@@ -230,46 +810,45 @@ class FontService {
           final fileName = entry.key;
           final filePath = entry.value;
 
-          if (_fonts.containsKey(fileName)) return;
+          if (target.containsKey(fileName)) return;
 
-          // 检查是否为 TTC 文件
-          if (filePath.toLowerCase().endsWith('.ttc')) {
+          if (_isFontCollectionFile(filePath)) {
             final familyNames = await _readAllFontFamilyNames(filePath);
             if (familyNames.isEmpty) {
-              // 无法解析 TTC 文件，使用文件名作为默认
-              _fonts[fileName] = FontMeta(
+              target[fileName] = FontMeta(
                 fileName: fileName,
                 fontFamily: fileName,
                 displayName: fileName,
                 filePath: filePath,
+                isLoaded: _loadedFontKeys.contains(fileName),
               );
             } else {
-              // 为每个子字体创建单独的记录
               for (int idx = 0; idx < familyNames.length; idx++) {
                 final familyName = familyNames[idx];
                 final uniqueKey = familyNames.length > 1
                     ? '${fileName}_$idx'
                     : fileName;
-                if (_fonts.containsKey(uniqueKey)) continue;
+                if (target.containsKey(uniqueKey)) continue;
 
-                _fonts[uniqueKey] = FontMeta(
+                target[uniqueKey] = FontMeta(
                   fileName: uniqueKey,
                   fontFamily: familyName,
                   displayName: _buildDisplayName(uniqueKey, familyName),
                   filePath: filePath,
+                  isLoaded: _loadedFontKeys.contains(uniqueKey),
                 );
               }
             }
           } else {
-            // 普通 TTF 文件
             final familyName = await _readFontFamilyName(filePath);
             final displayName = _buildDisplayName(fileName, familyName);
 
-            _fonts[fileName] = FontMeta(
+            target[fileName] = FontMeta(
               fileName: fileName,
               fontFamily: familyName,
               displayName: displayName,
               filePath: filePath,
+              isLoaded: _loadedFontKeys.contains(fileName),
             );
           }
         }),
@@ -277,150 +856,86 @@ class FontService {
     }
   }
 
-  /// 加载指定的字体到Flutter应用程序
-  ///
-  /// 根据字体文件类型选择不同的加载方式：
-  /// - TTC格式字体：读取文件字节流并使用FontLoader加载
-  /// - 其他格式字体：使用SystemFonts.loadFont加载
-  ///
-  /// [meta] 要加载的字体元数据
-  Future<void> loadFont(FontMeta meta) async {
-    if (meta.fileName == _defaultFontKey || meta.isLoaded) return;
-
-    if (meta.filePath.endsWith('.ttc')) {
-      try {
-        final file = File(meta.filePath);
-        final fileSize = await file.length();
-        // 限制 TTC 文件大小为 100MB，防止内存占用过高
-        const maxFileSize = 100 * 1024 * 1024;
-        if (fileSize > maxFileSize) {
-          debugPrint(
-            'TTC font file too large: ${meta.fileName} (${fileSize ~/ (1024 * 1024)}MB)',
-          );
-          meta.isLoaded = false;
-          return;
-        }
-
-        final bytes = await file.readAsBytes();
-        // 用 meta.fileName(对 TTC 子字体即 uniqueKey) 注册 FontLoader，加载 TTC 字体
-        final loader = FontLoader(meta.fileName)
-          ..addFont(
-            Future.value(
-              ByteData.view(
-                bytes.buffer,
-                bytes.offsetInBytes,
-                bytes.lengthInBytes,
-              ),
-            ),
-          );
-        await loader.load();
-        meta.isLoaded = true;
-      } catch (e) {
-        debugPrint('Failed to load TTC font ${meta.fileName}: $e');
-        meta.isLoaded = false;
-      }
-    } else {
-      try {
-        final loadedName = await _systemFonts.loadFont(meta.fileName);
-        if (loadedName != null) {
-          meta.isLoaded = true;
-        } else {
-          meta.isLoaded = false;
-        }
-      } catch (e) {
-        debugPrint('Failed to load font ${meta.fileName}: $e');
-        meta.isLoaded = false;
-      }
-    }
-  }
-
-  /// 扫描系统字体目录中的 TTC（TrueType Collection）字体文件
-  ///
-  /// 遍历系统字体目录，查找 .ttc 格式的字体文件
-  /// 限制扫描深度为2（根目录+一级子目录），避免过多的IO操作
-  /// 返回找到的 TTC 文件完整路径列表
-  Future<List<String>> _scanTtcFiles() async {
-    final directories = _getFontDirectories();
-    final ttcPaths = <String>[];
-
-    for (final dirPath in directories) {
-      final dir = Directory(dirPath);
-      if (!await dir.exists()) continue;
-
-      try {
-        // 扫描根目录
-        await for (final entity in dir.list()) {
-          if (entity is File && entity.path.toLowerCase().endsWith('.ttc')) {
-            ttcPaths.add(entity.path);
-          } else if (entity is Directory) {
-            // 扫描一级子目录
-            try {
-              await for (final subEntity in entity.list()) {
-                if (subEntity is File &&
-                    subEntity.path.toLowerCase().endsWith('.ttc')) {
-                  ttcPaths.add(subEntity.path);
-                }
-              }
-            } catch (_) {}
-          }
-        }
-      } catch (_) {}
-    }
-
-    return ttcPaths;
-  }
-
   /// 获取当前平台的系统字体目录列表
-  ///
-  /// 根据不同操作系统返回对应的字体目录路径：
-  /// - Windows: Windows/fonts 和用户字体目录
-  /// - macOS: 系统字体目录和用户字体目录
-  /// - Linux: 系统字体目录和本地字体目录
   List<String> _getFontDirectories() {
-    // Windows平台字体目录
+    if (_fontDirectoriesOverride != null) {
+      return _fontDirectoriesOverride;
+    }
+
     if (Platform.isWindows) {
       final windir = Platform.environment['windir'];
       final userProfile = Platform.environment['USERPROFILE'];
       return [
-        // 系统字体目录（C:\Windows\fonts\）
-        if (windir != null) '$windir/fonts/',
-        // 用户字体目录（C:\Users\用户名\AppData\Local\Microsoft\Windows\Fonts\）
-        if (userProfile != null)
+        if (windir != null && windir.isNotEmpty) '$windir/fonts/',
+        if (userProfile != null && userProfile.isNotEmpty)
           '$userProfile/AppData/Local/Microsoft/Windows/Fonts/',
       ];
     }
-    // macOS平台字体目录
+
     if (Platform.isMacOS) {
       final home = Platform.environment['HOME'];
       return [
-        // 系统级字体目录
         '/Library/Fonts/',
-        // 系统核心字体目录
         '/System/Library/Fonts/',
-        // 用户字体目录（/Users/用户名/Library/Fonts/）
-        if (home != null) '$home/Library/Fonts/',
+        if (home != null && home.isNotEmpty) '$home/Library/Fonts/',
       ];
     }
-    // Linux平台字体目录
-    if (Platform.isLinux) {
-      final home = Platform.environment['HOME'];
-      return [
-        // 系统字体目录
-        '/usr/share/fonts/',
-        // 本地系统字体目录
-        '/usr/local/share/fonts/',
-        // 用户字体目录
-        if (home != null) ...['$home/.local/share/fonts/', '$home/.fonts/'],
-      ];
+
+    if (_isLinux) {
+      return resolveLinuxFontDirectories(Platform.environment);
     }
-    // 其他不支持的平台返回空列表
+
     return [];
   }
 
-  /// 从SharedPreferences缓存中加载字体元数据
-  ///
-  /// 检查缓存版本是否匹配，版本不匹配时返回null
-  /// 解析JSON数据并转换为FontMeta对象映射表
+  /// 解析 Linux 平台常见的系统、用户、XDG 及 Flatpak 字体目录（去重保序）
+  @visibleForTesting
+  static List<String> resolveLinuxFontDirectories(
+    Map<String, String> environment,
+  ) {
+    final dirs = <String>[];
+    final seen = <String>{};
+
+    void addDir(String rawPath) {
+      final trimmed = rawPath.trim();
+      if (trimmed.isEmpty) return;
+      final normalized = p.posix.normalize(trimmed);
+      if (seen.add(normalized)) {
+        dirs.add(normalized);
+      }
+    }
+
+    addDir('/usr/share/fonts');
+    addDir('/usr/local/share/fonts');
+
+    final xdgDataDirs = environment['XDG_DATA_DIRS'];
+    if (xdgDataDirs != null && xdgDataDirs.isNotEmpty) {
+      for (final base in xdgDataDirs.split(':')) {
+        if (base.trim().isNotEmpty) {
+          addDir(p.posix.join(base.trim(), 'fonts'));
+        }
+      }
+    }
+
+    addDir('/run/host/fonts');
+    addDir('/run/host/user-fonts');
+
+    final xdgDataHome = environment['XDG_DATA_HOME'];
+    final home = environment['HOME'];
+    if (xdgDataHome != null && xdgDataHome.trim().isNotEmpty) {
+      addDir(p.posix.join(xdgDataHome.trim(), 'fonts'));
+    } else if (home != null && home.trim().isNotEmpty) {
+      addDir(p.posix.join(home.trim(), '.local', 'share', 'fonts'));
+    }
+
+    if (home != null && home.trim().isNotEmpty) {
+      addDir(p.posix.join(home.trim(), '.fonts'));
+    }
+
+    return dirs;
+  }
+
+  /// 从 SharedPreferences 缓存中加载字体元数据
   Future<Map<String, FontMeta>?> _loadCache() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -443,49 +958,34 @@ class FontService {
     }
   }
 
-  /// 将当前字体元数据保存到SharedPreferences缓存
-  ///
-  /// 将所有字体元数据转换为JSON格式并存储，
-  /// 同时更新缓存版本号
+  /// 将当前字体元数据保存到 SharedPreferences 缓存
   Future<void> _saveCache() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final list = _fonts.values.map((m) => m.toJson()).toList();
-      prefs.setInt(_cacheVersionKey, _cacheVersion);
-      prefs.setString(_cacheKey, jsonEncode(list));
+      await prefs.setInt(_cacheVersionKey, _cacheVersion);
+      await prefs.setString(_cacheKey, jsonEncode(list));
     } catch (_) {}
   }
 
   /// 构建字体的显示名称
   ///
-  /// 优先使用字体家族名称，如果与文件名不同则组合显示；
-  /// 无法获取家族名称时回退到文件名
-  String _buildDisplayName(String fileName, String familyName) {
-    if (familyName.isNotEmpty && familyName != fileName) {
-      return '$familyName / $fileName';
+  /// 优先使用字体家族/本地化名称，如果与基础标识不同则组合显示；
+  /// 无法获取家族名称时回退到基础标识
+  static String _buildDisplayName(String baseName, String localizedOrFamily) {
+    if (localizedOrFamily.isNotEmpty && localizedOrFamily != baseName) {
+      return '$localizedOrFamily / $baseName';
     }
-    return fileName;
+    return baseName;
   }
 
   /// 从字体文件中读取字体家族名称
-  ///
-  /// 支持解析TTC和单字体
-  /// 读取字体文件头部信息判断格式类型，根据SFVersion字段判断是否为TTC文件
-  ///
-  /// [filePath] 字体文件的完整路径
-  ///
-  /// 返回字体的家族名称，如果读取失败则返回空字符串
   Future<String> _readFontFamilyName(String filePath) async {
     final names = await _readAllFontFamilyNames(filePath);
     return names.isNotEmpty ? names.first : '';
   }
 
   /// 从字体文件中读取所有字体家族名称
-  ///
-  /// 对于 TTC 文件，返回所有子字体的家族名称
-  /// 对于普通 TTF 文件，返回单个名称的列表
-  ///
-  /// [filePath] 字体文件的完整路径
   Future<List<String>> _readAllFontFamilyNames(String filePath) async {
     RandomAccessFile? raf;
     try {
@@ -509,8 +1009,7 @@ class FontService {
     }
   }
 
-  /// 在 [recordsOffset] 处读取 [numTables] 个目录表记录。
-  /// TTF 与 TTC 子字体都通过此方法定位 name 表。
+  /// 在 [recordsOffset] 处读取 [numTables] 个目录表记录
   Future<({int offset, int length})?> _findNameTable(
     RandomAccessFile raf,
     int recordsOffset,
@@ -532,10 +1031,7 @@ class FontService {
     return null;
   }
 
-  /// 解析单个TTF字体的家族名称
-  ///
-  /// 读取字体文件的name表，遍历所有name记录，
-  /// 优先返回中文名称，其次返回英文名称
+  /// 解析单个 TTF/OTF 字体的家族名称
   Future<String> _parseSingleFontName(
     RandomAccessFile raf,
     Uint8List header,
@@ -548,10 +1044,7 @@ class FontService {
     return _parseNameTable(nameTable);
   }
 
-  /// 解析TTC集合中所有字体的家族名称
-  ///
-  /// TTC文件包含多个字体，遍历所有子字体，
-  /// 读取每个字体的name表获取家族名称
+  /// 解析 TTC/OTC 集合中所有字体的家族名称
   Future<List<String>> _parseAllTtcFontNames(
     RandomAccessFile raf,
     ByteData headerData,
@@ -583,13 +1076,6 @@ class FontService {
   }
 
   /// 从字体文件中读取指定位置的字节数据
-  ///
-  /// [raf] 已打开的随机访问文件
-  /// [position] 要读取的起始位置
-  /// [length] 要读取的字节长度
-  /// [maxLength] 最大允许读取的字节长度，默认 10MB
-  ///
-  /// 返回读取的字节数据，如果长度不足或超出限制则抛出异常
   Future<Uint8List> _readBytes(
     RandomAccessFile raf,
     int position,
@@ -611,11 +1097,7 @@ class FontService {
     return result;
   }
 
-  /// 解析字体name表获取字体名称
-  ///
-  /// 遍历name记录：
-  /// - 字体家族名(nameId=1)-字重(nameId=2)：用于区分常规/粗体/细体等
-  /// 最终返回 "家族名 (字重)"
+  /// 解析字体 name 表获取字体名称
   String _parseNameTable(Uint8List nameTable) {
     if (nameTable.length < 6) return '';
     final data = ByteData.view(
@@ -627,9 +1109,9 @@ class FontService {
     final count = data.getUint16(2, Endian.big);
     final stringOffset = data.getUint16(4, Endian.big);
 
-    String chineseFamily = '';
-    String englishFamily = '';
-    String subfamily = ''; // nameId=2
+    var chineseFamily = '';
+    var englishFamily = '';
+    var subfamily = ''; // nameId=2
 
     for (int i = 0; i < count; i++) {
       final recordOffset = 6 + i * 12;
@@ -655,8 +1137,12 @@ class FontService {
 
       if (nameId == 1) {
         if (isWinChinese) chineseFamily = _decodeUtf16BE(strBytes);
-        if (isWinEnglish && englishFamily.isEmpty) englishFamily = _decodeUtf16BE(strBytes);
-        if (isMac && englishFamily.isEmpty) englishFamily = _decodeMacRoman(strBytes);
+        if (isWinEnglish && englishFamily.isEmpty) {
+          englishFamily = _decodeUtf16BE(strBytes);
+        }
+        if (isMac && englishFamily.isEmpty) {
+          englishFamily = _decodeMacRoman(strBytes);
+        }
       } else if (nameId == 2) {
         if (subfamily.isEmpty) {
           final v = decode();
@@ -668,7 +1154,7 @@ class FontService {
     final family = chineseFamily.isNotEmpty ? chineseFamily : englishFamily;
     final weight = subfamily;
     final w = weight.toLowerCase();
-    // family 名已含字重(如"等线 Light")时不重复附加，避免"等线 Light (Light)"
+    // family 名已含字重（如"等线 Light"）时不重复附加，避免"等线 Light (Light)"
     if (weight.isEmpty ||
         w == 'regular' ||
         w == 'normal' ||
@@ -679,9 +1165,7 @@ class FontService {
     return '$family ($weight)';
   }
 
-  /// 将UTF-16大端编码的字节流解码为字符串
-  ///
-  /// 用于解码Windows平台字体名称
+  /// 将 UTF-16 大端编码的字节流解码为字符串
   String _decodeUtf16BE(Uint8List bytes) {
     if (bytes.length < 2) return '';
     final buffer = StringBuffer();
@@ -693,9 +1177,7 @@ class FontService {
     return buffer.toString().trim();
   }
 
-  /// 将Mac Roman编码的字节流解码为字符串
-  ///
-  /// 用于解码Mac平台字体名称
+  /// 将 Mac Roman 编码的字节流解码为字符串
   String _decodeMacRoman(Uint8List bytes) {
     final buffer = StringBuffer();
     for (final byte in bytes) {
@@ -704,5 +1186,4 @@ class FontService {
     }
     return buffer.toString().trim();
   }
-
 }
