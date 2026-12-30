@@ -74,8 +74,18 @@ class KaraokeLineText extends StatefulWidget {
   static const double _kEmphasisMinTokenMs = 1000.0;
   static const int _kEmphasisMaxWordChars = 7;
 
-  static String _stripPauseChars(String text) =>
-      text.contains('\u200B') ? text.replaceAll('\u200B', '') : text;
+  // 剥离不应进入展示文本的停顿/BOM 零宽控制符（保留 \u200C/\u200D 以避免破坏 Emoji 与连字塑形）
+  static String _stripPauseChars(String text) {
+    if (!text.contains('\u200B') &&
+        !text.contains('\uFEFF') &&
+        !text.contains('\u2060')) {
+      return text;
+    }
+    return text
+        .replaceAll('\u200B', '')
+        .replaceAll('\uFEFF', '')
+        .replaceAll('\u2060', '');
+  }
 
   // 将 token 列表拼接为干净的展示文本
   static String displayTextOf(List<LyricToken> tokens) =>
@@ -117,9 +127,9 @@ class KaraokeLineText extends StatefulWidget {
       }
     }
 
-    // 跳过零宽停顿符 \u200B，检查左右是否为行首/行尾或空格
+    // 跳过零宽控制符，检查左右是否为行首/行尾或空格
     int prev = visStart - 1;
-    while (prev >= 0 && _isZeroWidthPause(fullText.codeUnitAt(prev))) {
+    while (prev >= 0 && _isZeroWidthOrInvisible(fullText.codeUnitAt(prev))) {
       prev--;
     }
     final bool hasLeftBoundary =
@@ -128,7 +138,7 @@ class KaraokeLineText extends StatefulWidget {
 
     int next = visEnd;
     while (next < fullText.length &&
-        _isZeroWidthPause(fullText.codeUnitAt(next))) {
+        _isZeroWidthOrInvisible(fullText.codeUnitAt(next))) {
       next++;
     }
     final bool hasRightBoundary =
@@ -137,7 +147,7 @@ class KaraokeLineText extends StatefulWidget {
 
     int visibleChars = 0;
     for (final int rune in fullText.substring(visStart, visEnd).runes) {
-      if (!_isZeroWidthPause(rune)) {
+      if (!_isZeroWidthOrInvisible(rune)) {
         visibleChars++;
       }
     }
@@ -238,8 +248,8 @@ class KaraokeLineText extends StatefulWidget {
           p++;
           continue;
         }
-        if (_isZeroWidthPause(codeUnit)) {
-          // 音节间的零宽停顿不截断正在聚合的单词
+        if (_isZeroWidthOrInvisible(codeUnit)) {
+          // 音节间的零宽控制符不截断正在聚合的单词
           p++;
           continue;
         }
@@ -248,11 +258,15 @@ class KaraokeLineText extends StatefulWidget {
         while (q < endChar && !_isWordSeparator(fullText.codeUnitAt(q))) {
           q++;
         }
-        // 裁掉片段尾部可能紧贴的零宽停顿符
+        // 裁掉片段尾部可能紧贴的零宽控制符（保留内部 \u200D 供 Emoji/连字使用）
         int sliceEnd = q;
         while (sliceEnd > p &&
-            _isZeroWidthPause(fullText.codeUnitAt(sliceEnd - 1))) {
+            _isZeroWidthOrInvisible(fullText.codeUnitAt(sliceEnd - 1))) {
           sliceEnd--;
+        }
+        if (sliceEnd <= p) {
+          p = q;
+          continue;
         }
 
         final double sliceStartMs;
@@ -291,7 +305,18 @@ class KaraokeLineText extends StatefulWidget {
     return units;
   }
 
-  static bool _isZeroWidthPause(int codeUnit) => codeUnit == 0x200B;
+  static bool _isZeroWidthOrInvisible(int codeUnit) =>
+      codeUnit == 0x200B || // ZWSP
+      codeUnit == 0x200C || // ZWNJ
+      codeUnit == 0x200D || // ZWJ
+      codeUnit == 0x200E || // LRM
+      codeUnit == 0x200F || // RLM
+      (codeUnit >= 0x202A && codeUnit <= 0x202E) || // Bidi controls
+      codeUnit == 0x2060 || // Word Joiner
+      (codeUnit >= 0x2066 && codeUnit <= 0x2069) || // Bidi isolates
+      codeUnit == 0xFEFF || // BOM / ZWNBSP
+      codeUnit == 0x00AD || // Soft hyphen
+      codeUnit == 0x034F; // Combining grapheme joiner
 
   static bool _isWordSeparator(int codeUnit) =>
       codeUnit == 0x20 || // 普通空格
@@ -299,10 +324,14 @@ class KaraokeLineText extends StatefulWidget {
       codeUnit == 0x0A || // LF
       codeUnit == 0x0D || // CR
       codeUnit == 0x00A0 || // NBSP
+      codeUnit == 0x1680 || // Ogham space
+      (codeUnit >= 0x2000 && codeUnit <= 0x200A) || // En/Em/Thin spaces
+      codeUnit == 0x202F || // Narrow NBSP
+      codeUnit == 0x205F || // Mathematical space
       codeUnit == 0x3000; // 全角空格
 
   static bool _isBoundaryOrPause(int codeUnit) =>
-      _isWordSeparator(codeUnit) || _isZeroWidthPause(codeUnit);
+      _isWordSeparator(codeUnit) || _isZeroWidthOrInvisible(codeUnit);
 
   // 仅覆盖无空格连续书写的汉字与日文假名（不含韩文，韩文以空格分词可正常按词合并）
   static bool _containsContinuousScript(String text) {
@@ -345,19 +374,118 @@ class KaraokeWordUnit {
   double get durationMs => endMs - startMs;
 }
 
-/// 原始音节 token 时间轴：专供逐字擦除进度 (_sungCharsAt) 保持音节级精度
-class _TokenTiming {
-  const _TokenTiming({
-    required this.charLength,
+/// 单个可见字形在单行上的布局盒
+class _RowBox {
+  const _RowBox({required this.rowIndex, required this.rect});
+
+  final int rowIndex;
+  final Rect rect;
+}
+
+/// 乐句分段前提取出的原始可见推进片段
+class _RawSweepPiece {
+  const _RawSweepPiece({
+    required this.startChar,
+    required this.endChar,
+    required this.rowIndex,
+    required this.box,
     required this.startMs,
     required this.endMs,
+    required this.wordUnitIndex,
   });
 
-  final int charLength;
+  final int startChar;
+  final int endChar;
+  final int rowIndex;
+  final Rect box;
   final double startMs;
   final double endMs;
+  final int wordUnitIndex;
+}
+
+/// 单个可见水平字形切片（位于单一行上、不含空白间隙的连续墨迹区）
+class _SweepSegment {
+  const _SweepSegment({
+    required this.startChar,
+    required this.endChar,
+    required this.rowIndex,
+    required this.box,
+    required this.clipBox,
+    required this.startMs,
+    required this.endMs,
+    required this.startU,
+    required this.endU,
+    required this.sweepSpanU,
+    required this.wordUnitIndex,
+  });
+
+  final int startChar;
+  final int endChar;
+  final int rowIndex;
+  final Rect box;
+  // 非上浮模式使用的横向扩展裁剪盒（向相邻空格中点与行边缘延展，避免斜体字形悬挑被裁）
+  final Rect clipBox;
+  final double startMs;
+  final double endMs;
+  final double startU;
+  final double endU;
+  // 本段在 [startMs, endMs] 内推进的虚拟坐标增量：
+  // 乐句首段包含前置 +fade（0% 柔入），末段包含后置 +fade（100% 柔出），中间段等于 box.width
+  final double sweepSpanU;
+  final int wordUnitIndex;
 
   double get durationMs => endMs - startMs;
+
+  double localEdgeX(double sweepU) => box.left + (sweepU - startU);
+}
+
+/// 由连续演唱（相邻可见段间隙 <= 停顿阈值）构成的 1D 虚拟墨迹擦除轴
+class _SweepPhrase {
+  const _SweepPhrase({
+    required this.segments,
+    required this.totalU,
+    required this.fade,
+  });
+
+  final List<_SweepSegment> segments;
+  final double totalU;
+  final double fade;
+
+  /// 计算当前时刻在该乐句虚拟坐标轴上的推进位置：
+  /// - 乐句开始前返回 -fade（0% 高亮，零跳变柔入）
+  /// - 乐句结束时达到 totalU + fade（100% 高亮，零跳变柔出）
+  /// - 各段单调累加，即便脏歌词时间戳轻度重叠也不会出现倒退或跳变
+  double sweepUAt(double timeMs) {
+    if (segments.isEmpty) return 0.0;
+    double u = -fade;
+    for (final _SweepSegment seg in segments) {
+      final double duration = seg.durationMs;
+      final double progress = duration <= 0.0
+          ? (timeMs >= seg.startMs ? 1.0 : 0.0)
+          : ((timeMs - seg.startMs) / duration).clamp(0.0, 1.0);
+      u += seg.sweepSpanU * progress;
+    }
+    return u;
+  }
+}
+
+/// 将渲染矩形（单词、长音节单字）映射到所属乐句的 1D 虚拟坐标区间
+class _InkSlice {
+  const _InkSlice({
+    required this.rowIndex,
+    required this.box,
+    required this.phraseIndex,
+    required this.startU,
+    required this.endU,
+  });
+
+  final int rowIndex;
+  final Rect box;
+  final int phraseIndex;
+  final double startU;
+  final double endU;
+
+  double localEdgeX(double sweepU) => box.left + (sweepU - startU);
 }
 
 class _WordGeometry {
@@ -367,6 +495,7 @@ class _WordGeometry {
     required this.startMs,
     required this.endMs,
     required this.boxes,
+    required this.slices,
     required this.charBoxes,
   });
 
@@ -375,6 +504,7 @@ class _WordGeometry {
   final double startMs;
   final double endMs;
   final List<Rect> boxes;
+  final List<_InkSlice> slices;
 
   // 长音节按字拆出的几何；空表示该词不参与强调动画
   final List<_CharGeometry> charBoxes;
@@ -388,12 +518,14 @@ class _CharGeometry {
     required this.charIndex,
     required this.text,
     required this.boxes,
+    required this.slices,
     required this.rowTop,
   });
 
   final int charIndex;
   final String text;
   final List<Rect> boxes;
+  final List<_InkSlice> slices;
 
   final double rowTop;
 
@@ -402,28 +534,23 @@ class _CharGeometry {
   Offset glowOrigin = Offset.zero;
 }
 
-class _FillState {
-  const _FillState({
-    required this.beforeRows,
-    required this.afterRows,
-    required this.currentRow,
-    required this.edgeX,
-  });
-
-  final List<Rect> beforeRows;
-  final List<Rect> afterRows;
-  final Rect? currentRow;
-  final double edgeX;
-}
-
 class _KaraokeLineTextState extends State<KaraokeLineText>
     with SingleTickerProviderStateMixin {
-  static const double _kFadeRatio = 0.16;
+  // 对称软边羽化半径（相对字号）：单侧 0.22em
+  // 渐变中心精确同步字界，稳健越过字距留白为下一字柔和预染色且首尾速率均衡
+  static const double _kFadeRatio = 0.22;
+
+  // 相邻可见段间隙超过该阈值时切分为新乐句，避免句中长停顿时下一字悬停半亮
+  static const double _kPhrasePauseBreakMs = 250.0;
+  // 同一拆音节单词内部（如 ma + ke）的停顿容忍阈值
+  static const double _kIntraWordPauseBreakMs = 600.0;
 
   // 主行上浮幅度：相对字号的比例，以及像素上下限
   static const double _kFloatDistanceRatio = 0.07;
   static const double _kFloatDistanceMin = 1.7;
   static const double _kFloatDistanceMax = 3.3;
+  // 上浮动画最小时长（与沉淀判定共用，避免提前切换导致微跳）
+  static const double _kFloatRiseMinMs = 1000.0;
 
   // 长音节强调
   // 错峰：整个词分摊 du / 1.8 的起步偏移
@@ -452,7 +579,9 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
 
   TextPainter? _measurer;
   String _layoutKey = '';
-  List<_TokenTiming> _tokenTimings = const <_TokenTiming>[];
+  List<_SweepPhrase> _phrases = const <_SweepPhrase>[];
+  List<({int phraseIndex, _SweepSegment segment})> _allSegments =
+      const <({int phraseIndex, _SweepSegment segment})>[];
   List<_WordGeometry> _geometries = const <_WordGeometry>[];
 
   // 字形下伸（g/y 等）的墨迹会略微超出行盒，按行盒裁剪会被切掉
@@ -586,41 +715,252 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     _rowClipRects = clipRows;
 
     final List<LyricToken> tokens = widget.tokens;
-    // 1. 保留原始音节时间轴，确保水平擦除进度保持音节级精准度
-    final List<_TokenTiming> tokenTimings = <_TokenTiming>[];
-    for (int i = 0; i < tokens.length; i++) {
-      final LyricToken token = tokens[i];
-      final double start = token.start.inMicroseconds / 1000.0;
-      double end = token.end.inMicroseconds / 1000.0;
-      if (end <= start) {
-        final double? nextStart = i + 1 < tokens.length
-            ? tokens[i + 1].start.inMicroseconds / 1000.0
-            : null;
-        end = (nextStart != null && nextStart > start) ? nextStart : start;
-      }
-      tokenTimings.add(
-        _TokenTiming(
-          charLength: KaraokeLineText._stripPauseChars(token.text).length,
-          startMs: start,
-          endMs: end,
-        ),
-      );
-    }
-    _tokenTimings = tokenTimings;
+    final double fade = _fadeWidth;
 
-    // 2. 按空格分词聚合后的单词单元构建上浮与长音节强调几何
+    // 1. 按空格分词聚合单词单元（供上浮、长音节强调与词内短停顿归并共用）
     final List<KaraokeWordUnit> wordUnits = KaraokeLineText.buildWordUnits(
       tokens,
     );
+
+    // 2. 提取所有可见墨迹推进片段：跳过空格、空停顿占位与零宽/零盒字符，按像素宽度比例分配时间
+    final List<_RawSweepPiece> rawPieces = <_RawSweepPiece>[];
+    int charCursor = 0;
+    int unitCursor = 0;
+    int findWordUnitIndex(int charPos) {
+      while (unitCursor < wordUnits.length &&
+          wordUnits[unitCursor].endChar <= charPos) {
+        unitCursor++;
+      }
+      if (unitCursor < wordUnits.length &&
+          charPos >= wordUnits[unitCursor].startChar &&
+          charPos < wordUnits[unitCursor].endChar) {
+        return unitCursor;
+      }
+      return -1;
+    }
+
+    for (int i = 0; i < tokens.length; i++) {
+      final LyricToken token = tokens[i];
+      final String cleaned = KaraokeLineText._stripPauseChars(token.text);
+      final int tokenStartChar = charCursor;
+      final int tokenEndChar = charCursor + cleaned.length;
+      charCursor = tokenEndChar;
+      if (cleaned.isEmpty) continue;
+
+      final double startMs = token.start.inMicroseconds / 1000.0;
+      double endMs = token.end.inMicroseconds / 1000.0;
+      if (endMs <= startMs) {
+        final double? nextStart = i + 1 < tokens.length
+            ? tokens[i + 1].start.inMicroseconds / 1000.0
+            : null;
+        endMs = (nextStart != null && nextStart > startMs)
+            ? nextStart
+            : startMs;
+      }
+
+      final List<({int start, int end, List<_RowBox> rowBoxes})> visibleRuns =
+          <({int start, int end, List<_RowBox> rowBoxes})>[];
+      double totalTokenWidth = 0.0;
+
+      int p = tokenStartChar;
+      while (p < tokenEndChar) {
+        final int cu = fullText.codeUnitAt(p);
+        if (KaraokeLineText._isWordSeparator(cu) ||
+            KaraokeLineText._isZeroWidthOrInvisible(cu)) {
+          p++;
+          continue;
+        }
+        int q = p + 1;
+        while (q < tokenEndChar &&
+            !KaraokeLineText._isWordSeparator(fullText.codeUnitAt(q))) {
+          q++;
+        }
+        int runEnd = q;
+        while (runEnd > p &&
+            KaraokeLineText._isZeroWidthOrInvisible(
+              fullText.codeUnitAt(runEnd - 1),
+            )) {
+          runEnd--;
+        }
+        if (runEnd > p) {
+          final List<_RowBox> rowBoxes = _visibleRowBoxesForRange(
+            painter,
+            p,
+            runEnd,
+            rows,
+            clipRows,
+          );
+          if (rowBoxes.isNotEmpty) {
+            for (final _RowBox rb in rowBoxes) {
+              totalTokenWidth += rb.rect.width;
+            }
+            visibleRuns.add((start: p, end: runEnd, rowBoxes: rowBoxes));
+          }
+        }
+        p = q;
+      }
+
+      if (visibleRuns.isEmpty || totalTokenWidth <= 0.0) continue;
+
+      final double tokenDuration = endMs - startMs;
+      double accWidth = 0.0;
+      for (final ({int start, int end, List<_RowBox> rowBoxes}) run
+          in visibleRuns) {
+        final int unitIdx = findWordUnitIndex(run.start);
+        for (final _RowBox rb in run.rowBoxes) {
+          final double pieceStartMs =
+              startMs + tokenDuration * (accWidth / totalTokenWidth);
+          accWidth += rb.rect.width;
+          final double pieceEndMs =
+              startMs + tokenDuration * (accWidth / totalTokenWidth);
+          rawPieces.add(
+            _RawSweepPiece(
+              startChar: run.start,
+              endChar: run.end,
+              rowIndex: rb.rowIndex,
+              box: rb.rect,
+              startMs: pieceStartMs,
+              endMs: pieceEndMs,
+              wordUnitIndex: unitIdx,
+            ),
+          );
+        }
+      }
+    }
+
+    // 预计算每个原始片段在非上浮模式下的横向扩展裁剪盒（相邻空格取中点、行首尾延展到行边）
+    final List<Rect> nonFloatingClipBoxes = List<Rect>.generate(
+      rawPieces.length,
+      (int idx) => rawPieces[idx].box,
+    );
+    final Map<int, List<int>> pieceIndicesByRow = <int, List<int>>{};
+    for (int idx = 0; idx < rawPieces.length; idx++) {
+      pieceIndicesByRow
+          .putIfAbsent(rawPieces[idx].rowIndex, () => <int>[])
+          .add(idx);
+    }
+    for (final MapEntry<int, List<int>> entry in pieceIndicesByRow.entries) {
+      final int rowIndex = entry.key;
+      final List<int> indices = entry.value
+        ..sort(
+          (int a, int b) =>
+              rawPieces[a].box.left.compareTo(rawPieces[b].box.left),
+        );
+      final Rect rowClip = rowIndex < clipRows.length
+          ? clipRows[rowIndex]
+          : Rect.fromLTWH(0, 0, width, _paragraphSize.height);
+      for (int k = 0; k < indices.length; k++) {
+        final int idx = indices[k];
+        final Rect cur = rawPieces[idx].box;
+        final double clipLeft = k == 0
+            ? rowClip.left
+            : (rawPieces[indices[k - 1]].box.right + cur.left) * 0.5;
+        final double clipRight = k == indices.length - 1
+            ? rowClip.right
+            : (cur.right + rawPieces[indices[k + 1]].box.left) * 0.5;
+        nonFloatingClipBoxes[idx] = Rect.fromLTRB(
+          math.min(clipLeft, cur.left),
+          cur.top,
+          math.max(clipRight, cur.right),
+          cur.bottom,
+        );
+      }
+    }
+
+    // 3. 按停顿阈值把连续可见片段聚合成 _SweepPhrase，建立 1D 虚拟墨迹坐标轴 u
+    final List<_SweepPhrase> phrases = <_SweepPhrase>[];
+    final List<({int phraseIndex, _SweepSegment segment})> allSegments =
+        <({int phraseIndex, _SweepSegment segment})>[];
+    final Map<int, List<({int phraseIndex, _SweepSegment segment})>>
+    segmentsByUnit = <int, List<({int phraseIndex, _SweepSegment segment})>>{};
+
+    if (rawPieces.isNotEmpty) {
+      int phraseStart = 0;
+      void commitPhrase(int startIdx, int endIdx) {
+        final int phraseIndex = phrases.length;
+        final int count = endIdx - startIdx;
+        final List<_SweepSegment> segs = <_SweepSegment>[];
+        double u = 0.0;
+        for (int k = 0; k < count; k++) {
+          final int rawIdx = startIdx + k;
+          final _RawSweepPiece piece = rawPieces[rawIdx];
+          final double segWidth = piece.box.width;
+          final double startU = u;
+          final double endU = u + segWidth;
+          u = endU;
+
+          double spanU = segWidth;
+          if (k == 0) spanU += fade;
+          if (k == count - 1) spanU += fade;
+
+          final _SweepSegment seg = _SweepSegment(
+            startChar: piece.startChar,
+            endChar: piece.endChar,
+            rowIndex: piece.rowIndex,
+            box: piece.box,
+            clipBox: nonFloatingClipBoxes[rawIdx],
+            startMs: piece.startMs,
+            endMs: piece.endMs,
+            startU: startU,
+            endU: endU,
+            sweepSpanU: spanU,
+            wordUnitIndex: piece.wordUnitIndex,
+          );
+          segs.add(seg);
+          final ({int phraseIndex, _SweepSegment segment}) entry = (
+            phraseIndex: phraseIndex,
+            segment: seg,
+          );
+          allSegments.add(entry);
+          if (piece.wordUnitIndex >= 0) {
+            segmentsByUnit
+                .putIfAbsent(
+                  piece.wordUnitIndex,
+                  () => <({int phraseIndex, _SweepSegment segment})>[],
+                )
+                .add(entry);
+          }
+        }
+        phrases.add(_SweepPhrase(segments: segs, totalU: u, fade: fade));
+      }
+
+      for (int i = 1; i < rawPieces.length; i++) {
+        final _RawSweepPiece prev = rawPieces[i - 1];
+        final _RawSweepPiece cur = rawPieces[i];
+        final double gapMs = cur.startMs - prev.endMs;
+        final bool sameWordUnit =
+            prev.wordUnitIndex >= 0 && prev.wordUnitIndex == cur.wordUnitIndex;
+        final double breakThreshold = sameWordUnit
+            ? _kIntraWordPauseBreakMs
+            : _kPhrasePauseBreakMs;
+        if (gapMs > breakThreshold) {
+          commitPhrase(phraseStart, i);
+          phraseStart = i;
+        }
+      }
+      commitPhrase(phraseStart, rawPieces.length);
+    }
+
+    _phrases = phrases;
+    _allSegments = allSegments;
+
+    // 4. 为每个单词单元与长音节单字绑定 _InkSlice，供上浮与辉光按空间连续着色
     final List<_WordGeometry> geometries = <_WordGeometry>[];
-    for (final KaraokeWordUnit unit in wordUnits) {
-      final List<Rect> fullRowBoxes = _clipBoxesForRange(
-        painter,
-        unit.startChar,
-        unit.endChar,
-        rows,
-        clipRows,
-      );
+    for (int unitIdx = 0; unitIdx < wordUnits.length; unitIdx++) {
+      final KaraokeWordUnit unit = wordUnits[unitIdx];
+      final List<({int phraseIndex, _SweepSegment segment})> unitSegs =
+          segmentsByUnit[unitIdx] ??
+          const <({int phraseIndex, _SweepSegment segment})>[];
+      final List<_InkSlice> unitSlices = _buildUnitInkSlices(unitSegs);
+      final List<Rect> fullRowBoxes = unitSlices.isNotEmpty
+          ? <Rect>[for (final _InkSlice s in unitSlices) s.box]
+          : _clipBoxesForRange(
+              painter,
+              unit.startChar,
+              unit.endChar,
+              rows,
+              clipRows,
+            );
 
       final ({int visStart, int visEnd})? emphasisSpan = unit.emphasisSpan;
       // 长音节：逐字拆几何，供强调动画单独缩放/位移
@@ -632,6 +972,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
               fullText.substring(emphasisSpan.visStart, emphasisSpan.visEnd),
               rows,
               clipRows,
+              unitSlices,
             )
           : const <_CharGeometry>[];
 
@@ -655,6 +996,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
           startMs: unit.startMs,
           endMs: unit.endMs,
           boxes: fullRowBoxes,
+          slices: unitSlices,
           charBoxes: charBoxes,
         ),
       );
@@ -662,20 +1004,164 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     _geometries = geometries;
   }
 
-  // 当前时间"已唱完多少个字符"（保持音节级进度，不因按词上浮损失精校节奏）
-  double _sungCharsAt(double timeMs) {
-    double chars = 0.0;
-    for (final _TokenTiming timing in _tokenTimings) {
-      final double duration = timing.durationMs;
-      final double progress = duration <= 0
-          ? (timeMs >= timing.startMs ? 1.0 : 0.0)
-          : ((timeMs - timing.startMs) / duration).clamp(0.0, 1.0);
-      chars += timing.charLength * progress;
-      if (progress < 1.0) {
-        break;
+  // 把归属于同一单词单元的 _SweepSegment 按 (rowIndex, phraseIndex) 合并为连续 _InkSlice
+  List<_InkSlice> _buildUnitInkSlices(
+    List<({int phraseIndex, _SweepSegment segment})> unitSegs,
+  ) {
+    if (unitSegs.isEmpty) return const <_InkSlice>[];
+    final List<_InkSlice> slices = <_InkSlice>[];
+    int i = 0;
+    while (i < unitSegs.length) {
+      final int phraseIndex = unitSegs[i].phraseIndex;
+      final _SweepSegment first = unitSegs[i].segment;
+      final int rowIndex = first.rowIndex;
+      double left = first.box.left;
+      double right = first.box.right;
+      double top = first.box.top;
+      double bottom = first.box.bottom;
+      final double startU = first.startU;
+      double endU = first.endU;
+      int j = i + 1;
+      while (j < unitSegs.length &&
+          unitSegs[j].phraseIndex == phraseIndex &&
+          unitSegs[j].segment.rowIndex == rowIndex) {
+        final _SweepSegment seg = unitSegs[j].segment;
+        left = math.min(left, seg.box.left);
+        right = math.max(right, seg.box.right);
+        top = math.min(top, seg.box.top);
+        bottom = math.max(bottom, seg.box.bottom);
+        endU = seg.endU;
+        j++;
+      }
+      slices.add(
+        _InkSlice(
+          rowIndex: rowIndex,
+          box: Rect.fromLTRB(left, top, right, bottom),
+          phraseIndex: phraseIndex,
+          startU: startU,
+          endU: endU,
+        ),
+      );
+      i = j;
+    }
+    return slices;
+  }
+
+  // 将单字的布局盒映射到其所在单词单元的 _InkSlice（保持同词同行的 localEdgeX 严格一致）
+  List<_InkSlice> _mapBoxesToUnitSlices(
+    List<Rect> charBoxes,
+    List<Rect> rows,
+    List<_InkSlice> unitSlices,
+  ) {
+    if (charBoxes.isEmpty || unitSlices.isEmpty) return const <_InkSlice>[];
+    final List<_InkSlice> result = <_InkSlice>[];
+    for (final Rect box in charBoxes) {
+      final int rowIndex = _rowIndexAt(box.center.dy, rows);
+      _InkSlice? matched;
+      double bestDistance = double.infinity;
+      for (final _InkSlice candidate in unitSlices) {
+        if (candidate.rowIndex != rowIndex) continue;
+        final double center = box.center.dx;
+        if (center >= candidate.box.left - 0.5 &&
+            center <= candidate.box.right + 0.5) {
+          matched = candidate;
+          break;
+        }
+        final double dist = center < candidate.box.left
+            ? candidate.box.left - center
+            : center - candidate.box.right;
+        if (dist < bestDistance) {
+          bestDistance = dist;
+          matched = candidate;
+        }
+      }
+      matched ??= unitSlices.first;
+      final double localStartU = matched.startU + (box.left - matched.box.left);
+      result.add(
+        _InkSlice(
+          rowIndex: matched.rowIndex,
+          box: box,
+          phraseIndex: matched.phraseIndex,
+          startU: localStartU,
+          endU: localStartU + box.width,
+        ),
+      );
+    }
+    return result;
+  }
+
+  // 提取一段非空白文本在各行上的可见布局盒（过滤实际宽度 <= 0.01 的不可见盒，同行合并）
+  List<_RowBox> _visibleRowBoxesForRange(
+    TextPainter painter,
+    int startChar,
+    int endChar,
+    List<Rect> rows,
+    List<Rect> clipRows,
+  ) {
+    if (endChar <= startChar || rows.isEmpty) return const <_RowBox>[];
+    final Map<int, ({double left, double right})> byRow =
+        <int, ({double left, double right})>{};
+    for (final ui.TextBox box in painter.getBoxesForSelection(
+      TextSelection(baseOffset: startChar, extentOffset: endChar),
+    )) {
+      final Rect rect = box.toRect();
+      if (rect.width <= 0.01) continue;
+      final double midY = (rect.top + rect.bottom) / 2.0;
+      final int rowIndex = _rowIndexAt(midY, rows);
+      if (rowIndex < 0 || rowIndex >= clipRows.length) continue;
+      final ({double left, double right})? existing = byRow[rowIndex];
+      if (existing == null) {
+        byRow[rowIndex] = (left: rect.left, right: rect.right);
+      } else {
+        byRow[rowIndex] = (
+          left: math.min(existing.left, rect.left),
+          right: math.max(existing.right, rect.right),
+        );
       }
     }
-    return chars;
+    if (byRow.isEmpty) return const <_RowBox>[];
+    final List<int> rowIndices = byRow.keys.toList()..sort();
+    return <_RowBox>[
+      for (final int rowIndex in rowIndices)
+        _RowBox(
+          rowIndex: rowIndex,
+          rect: Rect.fromLTRB(
+            byRow[rowIndex]!.left,
+            clipRows[rowIndex].top,
+            byRow[rowIndex]!.right,
+            clipRows[rowIndex].bottom,
+          ),
+        ),
+    ];
+  }
+
+  // 合并同一行内水平相接或重叠的矩形，消除相邻字之间的子像素裁剪缝并减少 Path 节点
+  static List<Rect> _mergeRowRects(List<Rect> rects) {
+    if (rects.length <= 1) return rects;
+    final List<Rect> sorted = List<Rect>.of(rects)
+      ..sort((Rect a, Rect b) {
+        final int topCmp = a.top.compareTo(b.top);
+        if (topCmp != 0) return topCmp;
+        return a.left.compareTo(b.left);
+      });
+    final List<Rect> merged = <Rect>[sorted.first];
+    for (int i = 1; i < sorted.length; i++) {
+      final Rect cur = sorted[i];
+      final Rect prev = merged.last;
+      if ((cur.top - prev.top).abs() < 0.5 &&
+          (cur.bottom - prev.bottom).abs() < 0.5 &&
+          cur.left <= prev.right + 0.5) {
+        merged[merged.length - 1] = Rect.fromLTRB(
+          prev.left,
+          math.min(prev.top, cur.top),
+          math.max(prev.right, cur.right),
+          math.max(prev.bottom, cur.bottom),
+        );
+      } else {
+        merged.add(cur);
+      }
+    }
+    return merged;
   }
 
   // 行矩形：computeLineMetrics 的 height 是行高，逐行累加得到行顶
@@ -750,7 +1236,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     return boxes;
   }
 
-  // 把一个单词可见核心拆成单字几何（跳过聚合词内部可能夹带的 \u200B 停顿符）
+  // 把一个单词可见核心拆成单字几何（跳过零宽控制符与零宽排版盒）
   List<_CharGeometry> _buildCharBoxes(
     TextPainter painter,
     int startChar,
@@ -758,12 +1244,13 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     String tokenText,
     List<Rect> rows,
     List<Rect> clipRows,
+    List<_InkSlice> unitSlices,
   ) {
     final List<_CharGeometry> result = <_CharGeometry>[];
     int cursor = startChar;
     int index = 0;
     while (cursor < endChar) {
-      if (KaraokeLineText._isZeroWidthPause(
+      if (KaraokeLineText._isZeroWidthOrInvisible(
         tokenText.codeUnitAt(cursor - startChar),
       )) {
         cursor += 1;
@@ -776,20 +1263,31 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
         next,
         rows,
         clipRows,
-      );
+      ).where((Rect r) => r.width > 0.01).toList();
       while (boxes.isEmpty && next < endChar) {
-        if (KaraokeLineText._isZeroWidthPause(
+        if (KaraokeLineText._isZeroWidthOrInvisible(
           tokenText.codeUnitAt(next - startChar),
         )) {
           break;
         }
         next += 1;
-        boxes = _clipBoxesForRange(painter, cursor, next, rows, clipRows);
+        boxes = _clipBoxesForRange(
+          painter,
+          cursor,
+          next,
+          rows,
+          clipRows,
+        ).where((Rect r) => r.width > 0.01).toList();
       }
       if (boxes.isNotEmpty) {
         final int localStart = cursor - startChar;
         final int localEnd = math.min(next - startChar, tokenText.length);
         final int rowIndex = _rowIndexAt(boxes.first.center.dy, rows);
+        final List<_InkSlice> charSlices = _mapBoxesToUnitSlices(
+          boxes,
+          rows,
+          unitSlices,
+        );
         result.add(
           _CharGeometry(
             charIndex: index,
@@ -797,6 +1295,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                 ? tokenText.substring(localStart, localEnd)
                 : '',
             boxes: boxes,
+            slices: charSlices,
             rowTop: (rowIndex >= 0 && rowIndex < clipRows.length)
                 ? clipRows[rowIndex].top
                 : boxes.first.top,
@@ -888,31 +1387,6 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
         : 1.0 - _kEmphasisFall.transform(x * 2.0 - 1.0);
   }
 
-  // 取某个字符在段落坐标系里的盒子
-  ui.TextBox? _boxForChar(TextPainter painter, int index, int totalChars) {
-    List<ui.TextBox> boxes = painter.getBoxesForSelection(
-      TextSelection(baseOffset: index, extentOffset: index + 1),
-    );
-    if (boxes.isNotEmpty) {
-      return boxes.first;
-    }
-    if (index + 2 <= totalChars) {
-      boxes = painter.getBoxesForSelection(
-        TextSelection(baseOffset: index, extentOffset: index + 2),
-      );
-      if (boxes.isNotEmpty) {
-        return boxes.first;
-      }
-      boxes = painter.getBoxesForSelection(
-        TextSelection(baseOffset: index + 1, extentOffset: index + 2),
-      );
-      if (boxes.isNotEmpty) {
-        return boxes.first;
-      }
-    }
-    return null;
-  }
-
   // 所有行裁剪带的整体范围；底部可能超过段落高度
   Rect get _clipBounds {
     double bottom = _paragraphSize.height;
@@ -922,80 +1396,6 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
       }
     }
     return Rect.fromLTWH(0, 0, _paragraphSize.width, bottom);
-  }
-
-  // 按当前时间算出填充状态
-  _FillState _fillStateAt(double timeMs) {
-    final TextPainter? painter = _measurer;
-    final double width = _paragraphSize.width;
-    final double height = _paragraphSize.height;
-    if (painter == null || width <= 0 || height <= 0) {
-      return const _FillState(
-        beforeRows: <Rect>[],
-        afterRows: <Rect>[],
-        currentRow: null,
-        edgeX: 0,
-      );
-    }
-
-    final Rect whole = _clipBounds;
-    final int totalChars = _fullText.length;
-    final double sungChars = _sungCharsAt(timeMs);
-
-    // 整行未唱 / 整行已唱
-    if (sungChars <= 0.0) {
-      return _FillState(
-        beforeRows: const <Rect>[],
-        afterRows: <Rect>[whole],
-        currentRow: null,
-        edgeX: 0,
-      );
-    }
-    if (sungChars >= totalChars) {
-      return _FillState(
-        beforeRows: <Rect>[whole],
-        afterRows: const <Rect>[],
-        currentRow: null,
-        edgeX: width,
-      );
-    }
-
-    final List<Rect> rows = _lineRects(painter, width);
-    if (rows.isEmpty) {
-      return _FillState(
-        beforeRows: <Rect>[whole],
-        afterRows: const <Rect>[],
-        currentRow: null,
-        edgeX: width,
-      );
-    }
-
-    final int lastCharIndex = totalChars - 1;
-    final int caretIndex = sungChars.floor().clamp(0, lastCharIndex);
-    final double fraction = (sungChars - caretIndex).clamp(0.0, 1.0);
-    final ui.TextBox? edgeBox = _boxForChar(painter, caretIndex, totalChars);
-
-    int currentLine = rows.length - 1;
-    double edgeX = rows[currentLine].right;
-    if (edgeBox != null) {
-      final Rect boxRect = edgeBox.toRect();
-      currentLine = _rowIndexAt((boxRect.top + boxRect.bottom) / 2.0, rows);
-      edgeX = boxRect.left + boxRect.width * fraction;
-    }
-    final Rect row = currentLine < _rowClipRects.length
-        ? _rowClipRects[currentLine]
-        : rows[currentLine];
-    edgeX = edgeX.clamp(row.left, row.right);
-
-    final List<Rect> clipRows = _rowClipRects.length == rows.length
-        ? _rowClipRects
-        : rows;
-    return _FillState(
-      beforeRows: clipRows.sublist(0, currentLine),
-      afterRows: clipRows.sublist(currentLine + 1),
-      currentRow: row,
-      edgeX: edgeX,
-    );
   }
 
   // 计算单个运动单元当前时刻的上浮位移
@@ -1009,7 +1409,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     if (timeMs < geometry.startMs) return 0.0;
 
     final double durationMs = geometry.durationMs;
-    final double riseDuration = math.max(1000.0, durationMs);
+    final double riseDuration = math.max(_kFloatRiseMinMs, durationMs);
 
     final double elapsed = timeMs - geometry.startMs;
     final double progress = (elapsed / riseDuration).clamp(0.0, 1.0);
@@ -1024,85 +1424,283 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     return floatY * highlightFactor;
   }
 
-  // 当前行的软边遮罩
-  LinearGradient _edgeGradient({
+  // 单通道透明度软边遮罩（供辉光层及含自定义 shadows 的样式兜底使用）
+  LinearGradient _edgeAlphaGradient({
     required Rect bounds,
     required double edgeX,
     required double fade,
     required bool highlightSide,
   }) {
     final double w = bounds.width <= 0.0 ? 1.0 : bounds.width;
-    double a = ((edgeX - fade) / w).clamp(0.0, 1.0);
-    final double b = ((edgeX + fade) / w).clamp(0.0, 1.0);
-    if (b < a) {
-      a = b;
-    }
+    final double safeFade = math.max(fade, 0.5);
+    final double alignStart = ((edgeX - safeFade) / w) * 2.0 - 1.0;
+    final double alignEnd = ((edgeX + safeFade) / w) * 2.0 - 1.0;
     return LinearGradient(
-      begin: Alignment.centerLeft,
-      end: Alignment.centerRight,
+      begin: Alignment(alignStart, 0.0),
+      end: Alignment(alignEnd, 0.0),
       colors: highlightSide
-          ? const <Color>[
-              Colors.white,
-              Colors.white,
-              Colors.transparent,
-              Colors.transparent,
-            ]
-          : const <Color>[
-              Colors.transparent,
-              Colors.transparent,
-              Colors.white,
-              Colors.white,
-            ],
-      stops: <double>[0.0, a, b, 1.0],
+          ? const <Color>[Colors.white, Colors.transparent]
+          : const <Color>[Colors.transparent, Colors.white],
     );
+  }
+
+  // 软边水平擦除绘制：
+  // 优先用 Paint.shader 直接在主画布绘制渐变字形（无 ShaderMask 离屏 saveLayer、无白底伽马差异，
+  // 字唱完切回纯 highlightLayer 时像素无缝衔接不闪烁）；含自定义 shadows 时回退双层遮罩
+  Widget _buildWipedContent({
+    required String text,
+    required TextStyle effectiveStyle,
+    required int styleLayoutHash,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+    required Locale? locale,
+    required TextHeightBehavior? textHeightBehavior,
+    required TextWidthBasis textWidthBasis,
+    required double edgeX,
+    required double fade,
+    required Widget baseLayer,
+    required Widget highlightLayer,
+    required bool useDirectShader,
+    required Color baseColor,
+    required Color highlightColor,
+  }) {
+    if (useDirectShader) {
+      return CustomPaint(
+        painter: _WipedParagraphPainter(
+          text: text,
+          effectiveStyle: effectiveStyle,
+          styleLayoutHash: styleLayoutHash,
+          textAlign: widget.textAlign,
+          textScaler: textScaler,
+          textDirection: textDirection,
+          locale: locale,
+          textHeightBehavior: textHeightBehavior,
+          textWidthBasis: textWidthBasis,
+          edgeX: edgeX,
+          fade: fade,
+          highlightColor: highlightColor,
+          baseColor: baseColor,
+        ),
+        willChange: true,
+      );
+    }
+
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (Rect bounds) => _edgeAlphaGradient(
+            bounds: bounds,
+            edgeX: edgeX,
+            fade: fade,
+            highlightSide: false,
+          ).createShader(bounds),
+          child: baseLayer,
+        ),
+        ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (Rect bounds) => _edgeAlphaGradient(
+            bounds: bounds,
+            edgeX: edgeX,
+            fade: fade,
+            highlightSide: true,
+          ).createShader(bounds),
+          child: highlightLayer,
+        ),
+      ],
+    );
+  }
+
+  // 按空间重叠将切片渲染为纯底色 / 软边擦除 / 纯高亮（不依赖时间硬切）
+  Widget _buildSlicesVisual({
+    required String text,
+    required TextStyle effectiveStyle,
+    required int styleLayoutHash,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+    required Locale? locale,
+    required TextHeightBehavior? textHeightBehavior,
+    required TextWidthBasis textWidthBasis,
+    required List<_InkSlice> slices,
+    required List<Rect> fallbackRects,
+    required List<double> phraseSweepUs,
+    required double fade,
+    required Widget baseLayer,
+    required Widget highlightLayer,
+    required bool useDirectShader,
+    required Color baseColor,
+    required Color highlightColor,
+  }) {
+    if (slices.isEmpty) {
+      return ClipPath(
+        clipper: _RectsClipper(fallbackRects),
+        child: highlightLayer,
+      );
+    }
+
+    // 绝大多数情况（单个词/字位于单行单乐句内）：直出最小树，无多余 Stack
+    if (slices.length == 1) {
+      final _InkSlice slice = slices.first;
+      final double sweepU = phraseSweepUs[slice.phraseIndex];
+      final Widget content;
+      if (sweepU + fade <= slice.startU) {
+        content = baseLayer;
+      } else if (sweepU - fade >= slice.endU) {
+        content = highlightLayer;
+      } else {
+        content = _buildWipedContent(
+          text: text,
+          effectiveStyle: effectiveStyle,
+          styleLayoutHash: styleLayoutHash,
+          textScaler: textScaler,
+          textDirection: textDirection,
+          locale: locale,
+          textHeightBehavior: textHeightBehavior,
+          textWidthBasis: textWidthBasis,
+          edgeX: slice.localEdgeX(sweepU),
+          fade: fade,
+          baseLayer: baseLayer,
+          highlightLayer: highlightLayer,
+          useDirectShader: useDirectShader,
+          baseColor: baseColor,
+          highlightColor: highlightColor,
+        );
+      }
+      return ClipPath(
+        clipper: _RectsClipper(<Rect>[slice.box]),
+        child: content,
+      );
+    }
+
+    // 跨行折行单词或极端长停顿分段单词：同词共享外层 Transform，内部按切片独立着色
+    final List<Rect> unsungRects = <Rect>[];
+    final List<Rect> sungRects = <Rect>[];
+    final Map<int, ({double edgeX, List<Rect> rects})> wipingBuckets =
+        <int, ({double edgeX, List<Rect> rects})>{};
+
+    for (final _InkSlice slice in slices) {
+      final double sweepU = phraseSweepUs[slice.phraseIndex];
+      if (sweepU + fade <= slice.startU) {
+        unsungRects.add(slice.box);
+      } else if (sweepU - fade >= slice.endU) {
+        sungRects.add(slice.box);
+      } else {
+        final double edgeX = slice.localEdgeX(sweepU);
+        final int bucketKey = Object.hash(
+          slice.rowIndex,
+          (edgeX * 2.0).round(),
+        );
+        final ({double edgeX, List<Rect> rects})? bucket =
+            wipingBuckets[bucketKey];
+        if (bucket == null) {
+          wipingBuckets[bucketKey] = (edgeX: edgeX, rects: <Rect>[slice.box]);
+        } else {
+          bucket.rects.add(slice.box);
+        }
+      }
+    }
+
+    if (wipingBuckets.isEmpty && unsungRects.isEmpty) {
+      return ClipPath(
+        clipper: _RectsClipper(_mergeRowRects(sungRects)),
+        child: highlightLayer,
+      );
+    }
+    if (wipingBuckets.isEmpty && sungRects.isEmpty) {
+      return ClipPath(
+        clipper: _RectsClipper(_mergeRowRects(unsungRects)),
+        child: baseLayer,
+      );
+    }
+
+    final List<Widget> children = <Widget>[];
+    if (unsungRects.isNotEmpty) {
+      children.add(
+        ClipPath(
+          clipper: _RectsClipper(_mergeRowRects(unsungRects)),
+          child: baseLayer,
+        ),
+      );
+    }
+    if (sungRects.isNotEmpty) {
+      children.add(
+        ClipPath(
+          clipper: _RectsClipper(_mergeRowRects(sungRects)),
+          child: highlightLayer,
+        ),
+      );
+    }
+    for (final ({double edgeX, List<Rect> rects}) bucket
+        in wipingBuckets.values) {
+      children.add(
+        ClipPath(
+          clipper: _RectsClipper(_mergeRowRects(bucket.rects)),
+          child: _buildWipedContent(
+            text: text,
+            effectiveStyle: effectiveStyle,
+            styleLayoutHash: styleLayoutHash,
+            textScaler: textScaler,
+            textDirection: textDirection,
+            locale: locale,
+            textHeightBehavior: textHeightBehavior,
+            textWidthBasis: textWidthBasis,
+            edgeX: bucket.edgeX,
+            fade: fade,
+            baseLayer: baseLayer,
+            highlightLayer: highlightLayer,
+            useDirectShader: useDirectShader,
+            baseColor: baseColor,
+            highlightColor: highlightColor,
+          ),
+        ),
+      );
+    }
+    return Stack(fit: StackFit.expand, children: children);
   }
 
   // 单个音节/单字的上浮层
   Widget _buildFloatingLayer({
-    required List<Rect> clipRects,
+    required String text,
+    required TextStyle effectiveStyle,
+    required int styleLayoutHash,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+    required Locale? locale,
+    required TextHeightBehavior? textHeightBehavior,
+    required TextWidthBasis textWidthBasis,
+    required List<_InkSlice> slices,
+    required List<Rect> fallbackRects,
     required Offset offset,
     required double scale,
     required Offset scaleCenter,
-    required bool wiping,
-    required _FillState fill,
+    required List<double> phraseSweepUs,
     required double fade,
     required Widget baseLayer,
     required Widget highlightLayer,
+    required bool useDirectShader,
+    required Color baseColor,
+    required Color highlightColor,
   }) {
-    Widget content;
-    if (wiping) {
-      // 正在演唱中：水平擦除过渡，两层只差颜色
-      content = Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (Rect bounds) => _edgeGradient(
-              bounds: bounds,
-              edgeX: fill.edgeX,
-              fade: fade,
-              highlightSide: false,
-            ).createShader(bounds),
-            child: baseLayer,
-          ),
-          ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (Rect bounds) => _edgeGradient(
-              bounds: bounds,
-              edgeX: fill.edgeX,
-              fade: fade,
-              highlightSide: true,
-            ).createShader(bounds),
-            child: highlightLayer,
-          ),
-        ],
-      );
-    } else {
-      // 已唱完：整段高亮
-      content = highlightLayer;
-    }
-
-    content = ClipPath(clipper: _RectsClipper(clipRects), child: content);
+    final Widget content = _buildSlicesVisual(
+      text: text,
+      effectiveStyle: effectiveStyle,
+      styleLayoutHash: styleLayoutHash,
+      textScaler: textScaler,
+      textDirection: textDirection,
+      locale: locale,
+      textHeightBehavior: textHeightBehavior,
+      textWidthBasis: textWidthBasis,
+      slices: slices,
+      fallbackRects: fallbackRects,
+      phraseSweepUs: phraseSweepUs,
+      fade: fade,
+      baseLayer: baseLayer,
+      highlightLayer: highlightLayer,
+      useDirectShader: useDirectShader,
+      baseColor: baseColor,
+      highlightColor: highlightColor,
+    );
 
     if (scale != 1.0) {
       // 围绕该字自身中心缩放，再整体平移：合成一次变换，避免叠加两层
@@ -1125,40 +1723,59 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
     );
   }
 
-  // 光晕层
-  Widget _buildGlowLayer(
-    List<_GlowFrame> frames, {
-    required _FillState fill,
+  // 光晕层：按所属局部推进边缘分别遮罩，避免跨行发光字被错误行的 edgeX 裁切
+  Widget _buildGlowLayer({
+    required List<_GlowFrame> unmaskedFrames,
+    required List<({double edgeX, List<_GlowFrame> frames})> maskedBuckets,
     required double fade,
     required double width,
     required double height,
     required double bleed,
   }) {
-    final Widget paint = CustomPaint(
-      key: const ValueKey<String>('karaoke-glow'),
-      painter: _GlowPainter(frames),
-      willChange: true,
-    );
-    if (fill.currentRow == null || !width.isFinite || !height.isFinite) {
-      return paint;
+    final bool canMask = width.isFinite && height.isFinite;
+    final List<Widget> children = <Widget>[];
+
+    if (unmaskedFrames.isNotEmpty) {
+      children.add(
+        CustomPaint(painter: _GlowPainter(unmaskedFrames), willChange: true),
+      );
+    }
+    for (final ({double edgeX, List<_GlowFrame> frames}) bucket
+        in maskedBuckets) {
+      final Widget paint = CustomPaint(
+        painter: _GlowPainter(bucket.frames),
+        willChange: true,
+      );
+      if (!canMask) {
+        children.add(paint);
+        continue;
+      }
+      // 遮罩盒向上下各扩 bleed：光晕会溢出字形盒，超出遮罩范围的部分不会被裁
+      children.add(
+        Positioned(
+          left: 0,
+          top: -bleed,
+          width: width,
+          height: height + bleed * 2,
+          child: ShaderMask(
+            blendMode: BlendMode.dstIn,
+            shaderCallback: (Rect bounds) => _edgeAlphaGradient(
+              bounds: bounds,
+              edgeX: bucket.edgeX,
+              fade: fade * _kGlowFadeScale,
+              highlightSide: true,
+            ).createShader(bounds),
+            child: Transform.translate(offset: Offset(0, bleed), child: paint),
+          ),
+        ),
+      );
     }
 
-    // 遮罩盒向上下各扩 bleed：光晕会溢出字形盒，超出遮罩范围的部分不会被裁
-    return Positioned(
-      left: 0,
-      top: -bleed,
-      width: width,
-      height: height + bleed * 2,
-      child: ShaderMask(
-        blendMode: BlendMode.dstIn,
-        shaderCallback: (Rect bounds) => _edgeGradient(
-          bounds: bounds,
-          edgeX: fill.edgeX,
-          fade: fade * _kGlowFadeScale,
-          highlightSide: true,
-        ).createShader(bounds),
-        child: Transform.translate(offset: Offset(0, bleed), child: paint),
-      ),
+    return Stack(
+      key: const ValueKey<String>('karaoke-glow'),
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: children,
     );
   }
 
@@ -1182,23 +1799,48 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
         TextStyle effectiveStyle = widget.baseStyle.inherit
             ? defaultTextStyle.style.merge(widget.baseStyle)
             : widget.baseStyle;
+        TextStyle effectiveHighlightStyle = widget.highlightStyle.inherit
+            ? defaultTextStyle.style.merge(widget.highlightStyle)
+            : widget.highlightStyle;
         if (MediaQuery.boldTextOf(context)) {
           effectiveStyle = effectiveStyle.merge(
             const TextStyle(fontWeight: FontWeight.bold),
           );
+          effectiveHighlightStyle = effectiveHighlightStyle.merge(
+            const TextStyle(fontWeight: FontWeight.bold),
+          );
         }
+        final TextScaler textScaler = MediaQuery.textScalerOf(context);
+        final TextDirection textDirection = Directionality.of(context);
+        final Locale? locale = Localizations.maybeLocaleOf(context);
+        final TextHeightBehavior? textHeightBehavior =
+            defaultTextStyle.textHeightBehavior ??
+            DefaultTextHeightBehavior.maybeOf(context);
+        final TextWidthBasis textWidthBasis = defaultTextStyle.textWidthBasis;
+        final int styleLayoutHash = _styleLayoutHash(effectiveStyle);
+
         _ensureGeometry(
           maxWidth: maxWidth,
           style: effectiveStyle,
-          textScaler: MediaQuery.textScalerOf(context),
-          textDirection: Directionality.of(context),
-          locale: Localizations.maybeLocaleOf(context),
-          textHeightBehavior:
-              defaultTextStyle.textHeightBehavior ??
-              DefaultTextHeightBehavior.maybeOf(context),
-          textWidthBasis: defaultTextStyle.textWidthBasis,
+          textScaler: textScaler,
+          textDirection: textDirection,
+          locale: locale,
+          textHeightBehavior: textHeightBehavior,
+          textWidthBasis: textWidthBasis,
           fontSize: fontSize,
         );
+
+        final Color baseColor =
+            effectiveStyle.foreground?.color ??
+            effectiveStyle.color ??
+            Colors.white;
+        final Color highlightColor =
+            effectiveHighlightStyle.foreground?.color ??
+            effectiveHighlightStyle.color ??
+            baseColor;
+        final bool useDirectShader =
+            effectiveStyle.shadows == null &&
+            effectiveHighlightStyle.shadows == null;
 
         // 两层 Text：排版信息完全相同，只有颜色不同
         final Widget baseLayer = Text(
@@ -1229,7 +1871,10 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
           child: ValueListenableBuilder<double>(
             valueListenable: _timeMs,
             builder: (BuildContext context, double timeMs, Widget? child) {
-              final _FillState fill = _fillStateAt(timeMs);
+              final List<double> phraseSweepUs = <double>[
+                for (final _SweepPhrase phrase in _phrases)
+                  phrase.sweepUAt(timeMs),
+              ];
               // 高亮因子同时缩放颜色与上浮位移：交接后从 1 平滑回到 0
               final double highlightFactor = widget.highlightFactor.clamp(
                 0.0,
@@ -1238,72 +1883,110 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
               final double settledFloatY = -maxFloatDistance * highlightFactor;
               final List<Widget> layers = <Widget>[];
 
-              if (!widget.enableFloating || _geometries.isEmpty) {
-                // 未启用上浮动效时的兼容渲染路径
-                if (fill.beforeRows.isNotEmpty) {
+              if (_allSegments.isEmpty) {
+                // 全行为不可见空白时的兜底绘制
+                layers.add(baseLayer);
+              } else if (!widget.enableFloating || _geometries.isEmpty) {
+                // 非上浮模式：复用同一套乐句虚拟墨迹推进引擎，按空间渐变合并相邻矩形绘制
+                final List<Rect> unsungBoxes = <Rect>[];
+                final List<Rect> sungBoxes = <Rect>[];
+                final Map<int, ({double edgeX, List<Rect> rects})>
+                wipingBuckets = <int, ({double edgeX, List<Rect> rects})>{};
+
+                for (final ({int phraseIndex, _SweepSegment segment}) entry
+                    in _allSegments) {
+                  final _SweepSegment seg = entry.segment;
+                  final double sweepU = phraseSweepUs[entry.phraseIndex];
+                  if (sweepU + fade <= seg.startU) {
+                    unsungBoxes.add(seg.clipBox);
+                  } else if (sweepU - fade >= seg.endU) {
+                    sungBoxes.add(seg.clipBox);
+                  } else {
+                    final double edgeX = seg.localEdgeX(sweepU);
+                    final int bucketKey = Object.hash(
+                      seg.rowIndex,
+                      (edgeX * 2.0).round(),
+                    );
+                    final ({double edgeX, List<Rect> rects})? bucket =
+                        wipingBuckets[bucketKey];
+                    if (bucket == null) {
+                      wipingBuckets[bucketKey] = (
+                        edgeX: edgeX,
+                        rects: <Rect>[seg.clipBox],
+                      );
+                    } else {
+                      bucket.rects.add(seg.clipBox);
+                    }
+                  }
+                }
+
+                if (sungBoxes.isNotEmpty) {
                   layers.add(
                     ClipPath(
-                      clipper: _RectsClipper(fill.beforeRows),
+                      clipper: _RectsClipper(_mergeRowRects(sungBoxes)),
                       child: highlightLayer,
                     ),
                   );
                 }
-                if (fill.afterRows.isNotEmpty) {
+                if (unsungBoxes.isNotEmpty) {
                   layers.add(
                     ClipPath(
-                      clipper: _RectsClipper(fill.afterRows),
+                      clipper: _RectsClipper(_mergeRowRects(unsungBoxes)),
                       child: baseLayer,
                     ),
                   );
                 }
-                final Rect? currentRow = fill.currentRow;
-                if (currentRow != null) {
-                  final List<Rect> rowRects = <Rect>[currentRow];
+                for (final ({double edgeX, List<Rect> rects}) bucket
+                    in wipingBuckets.values) {
                   layers.add(
                     ClipPath(
-                      clipper: _RectsClipper(rowRects),
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (Rect bounds) => _edgeGradient(
-                          bounds: bounds,
-                          edgeX: fill.edgeX,
-                          fade: fade,
-                          highlightSide: false,
-                        ).createShader(bounds),
-                        child: baseLayer,
-                      ),
-                    ),
-                  );
-                  layers.add(
-                    ClipPath(
-                      clipper: _RectsClipper(rowRects),
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (Rect bounds) => _edgeGradient(
-                          bounds: bounds,
-                          edgeX: fill.edgeX,
-                          fade: fade,
-                          highlightSide: true,
-                        ).createShader(bounds),
-                        child: highlightLayer,
+                      clipper: _RectsClipper(_mergeRowRects(bucket.rects)),
+                      child: _buildWipedContent(
+                        text: text,
+                        effectiveStyle: effectiveStyle,
+                        styleLayoutHash: styleLayoutHash,
+                        textScaler: textScaler,
+                        textDirection: textDirection,
+                        locale: locale,
+                        textHeightBehavior: textHeightBehavior,
+                        textWidthBasis: textWidthBasis,
+                        edgeX: bucket.edgeX,
+                        fade: fade,
+                        baseLayer: baseLayer,
+                        highlightLayer: highlightLayer,
+                        useDirectShader: useDirectShader,
+                        baseColor: baseColor,
+                        highlightColor: highlightColor,
                       ),
                     ),
                   );
                 }
               } else {
-                // 上浮动效路径
+                // 上浮动效路径：颜色完全由空间渐变驱动，未开始上浮的字进入羽化区即提前平滑染色
                 final List<Rect> unsungBoxes = <Rect>[];
+                final List<Rect> stationarySungBoxes = <Rect>[];
+                final Map<int, ({double edgeX, List<Rect> rects})>
+                wipingUnsungBuckets =
+                    <int, ({double edgeX, List<Rect> rects})>{};
                 final List<Rect> settledBoxes = <Rect>[];
                 final List<Widget> floatingWidgets = <Widget>[];
-                final List<_GlowFrame> glowFrames = <_GlowFrame>[];
+                final List<_GlowFrame> unmaskedGlowFrames = <_GlowFrame>[];
+                final Map<int, ({double edgeX, List<_GlowFrame> frames})>
+                maskedGlowBuckets =
+                    <int, ({double edgeX, List<_GlowFrame> frames})>{};
                 final LyricGlowStyle? glow = _glow;
+                final double glowFade = fade * _kGlowFadeScale;
+
                 for (final _WordGeometry geom in _geometries) {
                   if (geom.boxes.isEmpty) continue;
 
                   final double startMs = geom.startMs;
                   final double endMs = geom.endMs;
                   final double durationMs = geom.durationMs;
-                  final double riseDuration = math.max(850.0, durationMs);
+                  final double riseDuration = math.max(
+                    _kFloatRiseMinMs,
+                    durationMs,
+                  );
                   final double riseEndMs = startMs + riseDuration;
 
                   // 强调参数：只影响单字变换，与逐字擦除 / 上浮互不干扰
@@ -1328,64 +2011,112 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                   final double emphasisStartMs = startMs;
 
                   if (timeMs < startMs) {
-                    // 尚未唱到的音节：保持原位未高亮
-                    unsungBoxes.addAll(geom.boxes);
-                  } else if (timeMs >= riseEndMs &&
-                      timeMs >= endMs &&
-                      timeMs >= emphasisEndMs) {
-                    // 唱完、浮动到位、强调波形也已归零：沉淀到高亮层
-                    settledBoxes.addAll(geom.boxes);
-                  } else if (charCount > 0) {
-                    // 长音节：逐字缩放 + 推挤 + 错峰以及原有的上浮
-                    final double tokenFloatY = _calculateTokenFloatY(
-                      geometry: geom,
-                      timeMs: timeMs,
-                      maxFloatDistance: maxFloatDistance,
-                      highlightFactor: highlightFactor,
-                    );
-                    final bool isWiping = timeMs < endMs;
+                    // 尚未开始上浮：保持原位（y=0，不额外包 Transform），
+                    // 但若前字羽化波已触达本字，则平滑提前染色
+                    if (geom.slices.isEmpty) {
+                      unsungBoxes.addAll(geom.boxes);
+                    } else {
+                      for (final _InkSlice slice in geom.slices) {
+                        final double sweepU = phraseSweepUs[slice.phraseIndex];
+                        if (sweepU + fade <= slice.startU) {
+                          unsungBoxes.add(slice.box);
+                        } else if (sweepU - fade >= slice.endU) {
+                          stationarySungBoxes.add(slice.box);
+                        } else {
+                          final double edgeX = slice.localEdgeX(sweepU);
+                          final int bucketKey = Object.hash(
+                            slice.rowIndex,
+                            (edgeX * 2.0).round(),
+                          );
+                          final ({double edgeX, List<Rect> rects})? bucket =
+                              wipingUnsungBuckets[bucketKey];
+                          if (bucket == null) {
+                            wipingUnsungBuckets[bucketKey] = (
+                              edgeX: edgeX,
+                              rects: <Rect>[slice.box],
+                            );
+                          } else {
+                            bucket.rects.add(slice.box);
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    bool allSlicesFullySung = true;
+                    for (final _InkSlice slice in geom.slices) {
+                      if (phraseSweepUs[slice.phraseIndex] - fade <
+                          slice.endU) {
+                        allSlicesFullySung = false;
+                        break;
+                      }
+                    }
 
-                    for (final _CharGeometry char in geom.charBoxes) {
-                      final double charStartMs =
-                          emphasisStartMs + staggerMs * char.charIndex;
-                      final double wave = _emphasisWave(
-                        (timeMs - charStartMs) / emphasisDuMs,
-                      );
-                      final double charScale =
-                          1.0 + wave * _kEmphasisScaleAmount * emphasisAmount;
-                      final double dxEm =
-                          -wave *
-                          _kEmphasisPushEm *
-                          emphasisAmount *
-                          ((charCount - 1) / 2.0 - char.charIndex);
-                      final double dyEm =
-                          -wave * _kEmphasisLiftEm * emphasisAmount;
-                      final Offset charOffset = Offset(
-                        dxEm * fontSize,
-                        tokenFloatY + dyEm * fontSize,
-                      );
-                      final Offset scaleCenter = char.boxes.first.center;
-
-                      floatingWidgets.add(
-                        _buildFloatingLayer(
-                          clipRects: char.boxes,
-                          offset: charOffset,
-                          scale: charScale,
-                          scaleCenter: scaleCenter,
-                          wiping: isWiping,
-                          fill: fill,
-                          fade: fade,
-                          baseLayer: baseLayer,
-                          highlightLayer: highlightLayer,
-                        ),
+                    if (allSlicesFullySung &&
+                        timeMs >= riseEndMs &&
+                        timeMs >= endMs &&
+                        timeMs >= emphasisEndMs) {
+                      // 唱完、渐变尾端已完全离开、浮动到位且强调归零：沉淀到高亮层
+                      settledBoxes.addAll(geom.boxes);
+                    } else if (charCount > 0) {
+                      // 长音节：逐字缩放 + 推挤 + 错峰以及原有的上浮
+                      final double tokenFloatY = _calculateTokenFloatY(
+                        geometry: geom,
+                        timeMs: timeMs,
+                        maxFloatDistance: maxFloatDistance,
+                        highlightFactor: highlightFactor,
                       );
 
-                      final TextPainter? glowPainter = char.glowPainter;
-                      if (glow != null && glowPainter != null) {
-                        final double glowAlpha = wave * highlightFactor;
-                        if (glowAlpha > _kGlowMinAlpha) {
-                          glowFrames.add(
-                            _GlowFrame(
+                      for (final _CharGeometry char in geom.charBoxes) {
+                        final double charStartMs =
+                            emphasisStartMs + staggerMs * char.charIndex;
+                        final double wave = _emphasisWave(
+                          (timeMs - charStartMs) / emphasisDuMs,
+                        );
+                        final double charScale =
+                            1.0 + wave * _kEmphasisScaleAmount * emphasisAmount;
+                        final double dxEm =
+                            -wave *
+                            _kEmphasisPushEm *
+                            emphasisAmount *
+                            ((charCount - 1) / 2.0 - char.charIndex);
+                        final double dyEm =
+                            -wave * _kEmphasisLiftEm * emphasisAmount;
+                        final Offset charOffset = Offset(
+                          dxEm * fontSize,
+                          tokenFloatY + dyEm * fontSize,
+                        );
+                        final Offset scaleCenter = char.boxes.first.center;
+
+                        floatingWidgets.add(
+                          _buildFloatingLayer(
+                            text: text,
+                            effectiveStyle: effectiveStyle,
+                            styleLayoutHash: styleLayoutHash,
+                            textScaler: textScaler,
+                            textDirection: textDirection,
+                            locale: locale,
+                            textHeightBehavior: textHeightBehavior,
+                            textWidthBasis: textWidthBasis,
+                            slices: char.slices,
+                            fallbackRects: char.boxes,
+                            offset: charOffset,
+                            scale: charScale,
+                            scaleCenter: scaleCenter,
+                            phraseSweepUs: phraseSweepUs,
+                            fade: fade,
+                            baseLayer: baseLayer,
+                            highlightLayer: highlightLayer,
+                            useDirectShader: useDirectShader,
+                            baseColor: baseColor,
+                            highlightColor: highlightColor,
+                          ),
+                        );
+
+                        final TextPainter? glowPainter = char.glowPainter;
+                        if (glow != null && glowPainter != null) {
+                          final double glowAlpha = wave * highlightFactor;
+                          if (glowAlpha > _kGlowMinAlpha) {
+                            final _GlowFrame frame = _GlowFrame(
                               painter: glowPainter,
                               origin: char.glowOrigin,
                               box: char.boxes.first,
@@ -1395,44 +2126,87 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                               spread:
                                   (glow.radiusEm + glow.haloEm) * fontSize +
                                   4.0,
-                            ),
-                          );
+                            );
+                            if (char.slices.isEmpty) {
+                              unmaskedGlowFrames.add(frame);
+                            } else {
+                              final _InkSlice glowSlice = char.slices.first;
+                              final double sweepU =
+                                  phraseSweepUs[glowSlice.phraseIndex];
+                              if (sweepU + glowFade > glowSlice.startU) {
+                                if (sweepU - glowFade >= glowSlice.endU) {
+                                  unmaskedGlowFrames.add(frame);
+                                } else {
+                                  final double edgeX = glowSlice.localEdgeX(
+                                    sweepU,
+                                  );
+                                  final int bucketKey = Object.hash(
+                                    glowSlice.rowIndex,
+                                    (edgeX * 2.0).round(),
+                                  );
+                                  final ({
+                                    double edgeX,
+                                    List<_GlowFrame> frames,
+                                  })?
+                                  bucket = maskedGlowBuckets[bucketKey];
+                                  if (bucket == null) {
+                                    maskedGlowBuckets[bucketKey] = (
+                                      edgeX: edgeX,
+                                      frames: <_GlowFrame>[frame],
+                                    );
+                                  } else {
+                                    bucket.frames.add(frame);
+                                  }
+                                }
+                              }
+                            }
+                          }
                         }
                       }
+                    } else {
+                      // 普通音节：整词一起浮动，颜色沿空间羽化平滑收尾不瞬闪
+                      final double tokenFloatY = _calculateTokenFloatY(
+                        geometry: geom,
+                        timeMs: timeMs,
+                        maxFloatDistance: maxFloatDistance,
+                        highlightFactor: highlightFactor,
+                      );
+
+                      floatingWidgets.add(
+                        _buildFloatingLayer(
+                          text: text,
+                          effectiveStyle: effectiveStyle,
+                          styleLayoutHash: styleLayoutHash,
+                          textScaler: textScaler,
+                          textDirection: textDirection,
+                          locale: locale,
+                          textHeightBehavior: textHeightBehavior,
+                          textWidthBasis: textWidthBasis,
+                          slices: geom.slices,
+                          fallbackRects: geom.boxes,
+                          offset: Offset(0, tokenFloatY),
+                          scale: 1.0,
+                          scaleCenter: geom.boxes.first.center,
+                          phraseSweepUs: phraseSweepUs,
+                          fade: fade,
+                          baseLayer: baseLayer,
+                          highlightLayer: highlightLayer,
+                          useDirectShader: useDirectShader,
+                          baseColor: baseColor,
+                          highlightColor: highlightColor,
+                        ),
+                      );
                     }
-                  } else {
-                    // 普通音节：整词一起浮动
-                    final double tokenFloatY = _calculateTokenFloatY(
-                      geometry: geom,
-                      timeMs: timeMs,
-                      maxFloatDistance: maxFloatDistance,
-                      highlightFactor: highlightFactor,
-                    );
-
-                    final bool isWiping = timeMs < endMs;
-
-                    floatingWidgets.add(
-                      _buildFloatingLayer(
-                        clipRects: geom.boxes,
-                        offset: Offset(0, tokenFloatY),
-                        scale: 1.0,
-                        scaleCenter: geom.boxes.first.center,
-                        wiping: isWiping,
-                        fill: fill,
-                        fade: fade,
-                        baseLayer: baseLayer,
-                        highlightLayer: highlightLayer,
-                      ),
-                    );
                   }
                 }
 
                 // 长音节辉光：单独一层，位于所有文字之下，不受逐字裁剪影响
-                if (glowFrames.isNotEmpty) {
+                if (unmaskedGlowFrames.isNotEmpty ||
+                    maskedGlowBuckets.isNotEmpty) {
                   layers.add(
                     _buildGlowLayer(
-                      glowFrames,
-                      fill: fill,
+                      unmaskedFrames: unmaskedGlowFrames,
+                      maskedBuckets: maskedGlowBuckets.values.toList(),
                       fade: fade,
                       width: width,
                       height: _paragraphSize.height,
@@ -1447,8 +2221,47 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                 if (unsungBoxes.isNotEmpty) {
                   layers.add(
                     ClipPath(
-                      clipper: _RectsClipper(unsungBoxes),
+                      clipper: _RectsClipper(_mergeRowRects(unsungBoxes)),
                       child: baseLayer,
+                    ),
+                  );
+                }
+
+                // 尚未上浮但已进入羽化渐变区的提前染色音节层
+                for (final ({double edgeX, List<Rect> rects}) bucket
+                    in wipingUnsungBuckets.values) {
+                  layers.add(
+                    ClipPath(
+                      clipper: _RectsClipper(_mergeRowRects(bucket.rects)),
+                      child: _buildWipedContent(
+                        text: text,
+                        effectiveStyle: effectiveStyle,
+                        styleLayoutHash: styleLayoutHash,
+                        textScaler: textScaler,
+                        textDirection: textDirection,
+                        locale: locale,
+                        textHeightBehavior: textHeightBehavior,
+                        textWidthBasis: textWidthBasis,
+                        edgeX: bucket.edgeX,
+                        fade: fade,
+                        baseLayer: baseLayer,
+                        highlightLayer: highlightLayer,
+                        useDirectShader: useDirectShader,
+                        baseColor: baseColor,
+                        highlightColor: highlightColor,
+                      ),
+                    ),
+                  );
+                }
+
+                // 异常重叠时间戳下尚未到 startMs 但已被扫过的静止高亮兜底层
+                if (stationarySungBoxes.isNotEmpty) {
+                  layers.add(
+                    ClipPath(
+                      clipper: _RectsClipper(
+                        _mergeRowRects(stationarySungBoxes),
+                      ),
+                      child: highlightLayer,
                     ),
                   );
                 }
@@ -1460,7 +2273,7 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
                       filterQuality: FilterQuality.low,
                       offset: Offset(0, settledFloatY),
                       child: ClipPath(
-                        clipper: _RectsClipper(settledBoxes),
+                        clipper: _RectsClipper(_mergeRowRects(settledBoxes)),
                         child: highlightLayer,
                       ),
                     ),
@@ -1491,6 +2304,109 @@ class _KaraokeLineTextState extends State<KaraokeLineText>
       },
     );
   }
+}
+
+// 直接在主画布用 Paint.shader 绘制水平软边渐变文字（不经过 ShaderMask 离屏 saveLayer），
+// 消除离屏层切换与纯白遮罩造成的字重/亮度微闪，同时原生兼容 MaskFilter.blur
+class _WipedParagraphPainter extends CustomPainter {
+  const _WipedParagraphPainter({
+    required this.text,
+    required this.effectiveStyle,
+    required this.styleLayoutHash,
+    required this.textAlign,
+    required this.textScaler,
+    required this.textDirection,
+    required this.locale,
+    required this.textHeightBehavior,
+    required this.textWidthBasis,
+    required this.edgeX,
+    required this.fade,
+    required this.highlightColor,
+    required this.baseColor,
+  });
+
+  final String text;
+  final TextStyle effectiveStyle;
+  final int styleLayoutHash;
+  final TextAlign textAlign;
+  final TextScaler textScaler;
+  final TextDirection textDirection;
+  final Locale? locale;
+  final TextHeightBehavior? textHeightBehavior;
+  final TextWidthBasis textWidthBasis;
+  final double edgeX;
+  final double fade;
+  final Color highlightColor;
+  final Color baseColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double safeFade = math.max(fade, 0.5);
+    final Paint? originalFg = effectiveStyle.foreground;
+    final Paint paint = Paint()
+      // 保持与 highlightLayer 相同的 RGB 亮度用于字体对比度伽马，同时 alpha=1 不衰减 shader
+      ..color = highlightColor.withValues(alpha: 1.0)
+      ..shader = ui.Gradient.linear(
+        Offset(edgeX - safeFade, 0.0),
+        Offset(edgeX + safeFade, 0.0),
+        <Color>[highlightColor, baseColor],
+      );
+    if (originalFg != null) {
+      paint
+        ..maskFilter = originalFg.maskFilter
+        ..style = originalFg.style
+        ..strokeWidth = originalFg.strokeWidth
+        ..isAntiAlias = originalFg.isAntiAlias;
+    }
+
+    final TextStyle shaderStyle = TextStyle(
+      inherit: false,
+      foreground: paint,
+      fontSize: effectiveStyle.fontSize,
+      fontWeight: effectiveStyle.fontWeight,
+      fontStyle: effectiveStyle.fontStyle,
+      letterSpacing: effectiveStyle.letterSpacing,
+      wordSpacing: effectiveStyle.wordSpacing,
+      textBaseline: effectiveStyle.textBaseline,
+      height: effectiveStyle.height,
+      leadingDistribution: effectiveStyle.leadingDistribution,
+      locale: effectiveStyle.locale,
+      fontFeatures: effectiveStyle.fontFeatures,
+      fontVariations: effectiveStyle.fontVariations,
+      fontFamily: effectiveStyle.fontFamily,
+      fontFamilyFallback: effectiveStyle.fontFamilyFallback,
+      overflow: effectiveStyle.overflow,
+    );
+
+    final TextPainter painter = TextPainter(
+      text: TextSpan(text: text, style: shaderStyle),
+      textDirection: textDirection,
+      textAlign: textAlign,
+      textScaler: textScaler,
+      locale: locale,
+      textHeightBehavior: textHeightBehavior,
+      textWidthBasis: textWidthBasis,
+    )..layout(minWidth: size.width, maxWidth: size.width);
+    painter.paint(canvas, Offset.zero);
+    painter.dispose();
+  }
+
+  @override
+  bool shouldRepaint(_WipedParagraphPainter oldDelegate) =>
+      oldDelegate.edgeX != edgeX ||
+      oldDelegate.fade != fade ||
+      oldDelegate.highlightColor != highlightColor ||
+      oldDelegate.baseColor != baseColor ||
+      oldDelegate.text != text ||
+      oldDelegate.styleLayoutHash != styleLayoutHash ||
+      oldDelegate.textAlign != textAlign ||
+      oldDelegate.textScaler != textScaler ||
+      oldDelegate.textDirection != textDirection ||
+      oldDelegate.locale != locale ||
+      oldDelegate.textHeightBehavior != textHeightBehavior ||
+      oldDelegate.textWidthBasis != textWidthBasis ||
+      oldDelegate.effectiveStyle.foreground?.maskFilter !=
+          effectiveStyle.foreground?.maskFilter;
 }
 
 // 一个正在发光的字：段落只构建一次，每帧只改图层 alpha

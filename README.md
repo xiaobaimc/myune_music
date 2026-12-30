@@ -55,6 +55,10 @@
 
 Myune Music Android 手机与平板适配版，基于 xiaobaimc/myune_music 0.9.3 构建
 
+- [myune_music_desktop_lyrics](https://github.com/Senshui163/myune_music_desktop_lyrics)
+
+Myune Music 桌面歌词增强版 · Windows 透明置顶双语歌词，支持拖动和鼠标穿透
+
 ## 🔧关于 Linux
 
 对于0.9.1及以下的版本，需要安装 `libmpv`
