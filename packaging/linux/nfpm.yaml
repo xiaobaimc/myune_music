@@ -19,13 +19,9 @@ overrides:
   deb:
     depends:
       - libgtk-3-0t64 | libgtk-3-0
-      - libkeybinder-3.0-0
-      - libayatana-appindicator3-1
   rpm:
     depends:
       - libgtk-3.so.0()(64bit)
-      - libkeybinder-3.0.so.0()(64bit)
-      - libayatana-appindicator3.so.1()(64bit)
 
 contents:
   - src: build/linux/x64/release/bundle/

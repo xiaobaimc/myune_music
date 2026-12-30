@@ -61,20 +61,22 @@ Myune Music 桌面歌词增强版 · Windows 透明置顶双语歌词，支持�
 
 ## 🔧关于 Linux
 
-对于0.9.1及以下的版本，需要安装 `libmpv`
+对于 0.9.6 及以上版本，通常无需安装外部依赖
 
-例如 **Ubuntu/Debian**
-
-``` bash
-sudo apt install libmpv-dev mpv 
-```
-
-对于0.9.2及以上版本，需要安装 `keybinder-3.0` 以使用全局快捷键
+对于 0.9.2 ~ 0.9.5 版本，需要安装 `keybinder-3.0` 以使用全局快捷键
 
 例如 **Ubuntu/Debian**
 
 ``` bash
 sudo apt install keybinder-3.0
+```
+
+对于 0.9.1 及以下版本，需要安装 `libmpv`
+
+例如 **Ubuntu/Debian**
+
+``` bash
+sudo apt install libmpv-dev mpv 
 ```
 
 如果遇到快捷方式（.desktop）不显示图标的问题 请参考 [issues #114](https://github.com/xiaobaimc/myune_music/issues/114)

@@ -207,9 +207,9 @@ jobs:
             ninja-build \
             pkg-config \
             libgtk-3-dev \
+            libx11-dev \
+            libxi-dev \
             liblzma-dev \
-            libayatana-appindicator3-dev \
-            libkeybinder-3.0-dev \
             python3-pil
 
       - name: Install dependencies
