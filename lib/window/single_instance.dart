@@ -1,24 +1,31 @@
-import 'dart:ffi';
 import 'dart:io';
 
-import 'package:ffi/ffi.dart';
+import 'package:nativeapi/nativeapi.dart'
+    show Application, ApplicationSecondInstanceEvent, ListenerId;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'app_window.dart';
-
 const String kSingleInstancePrefsKey = 'singleInstance';
+
+typedef SecondInstanceHandler =
+    void Function(List<String> arguments, String? workingDirectory);
 
 class SingleInstance {
   SingleInstance._();
 
-  static const String _mutexName = r'Local\MyuneMusic-SingleInstance';
-  static const int _errorAlreadyExists = 183;
+  // 与 Linux APPLICATION_ID（com.example.myune_music）保持一致
+  static const String _identifier = 'com.example.myune_music';
 
-  // 持有互斥量句柄，保证进程存活期间命名互斥量一直存在
-  static int _mutexHandle = 0;
+  static ListenerId? _listenerId;
+  static SecondInstanceHandler? _onSecondInstance;
+  static ({List<String> arguments, String? workingDirectory})?
+  _pendingActivation;
 
-  static Future<void> enforceIfEnabled() async {
-    if (!Platform.isWindows) return;
+  static bool get _isSupportedPlatform =>
+      Platform.isWindows || Platform.isLinux;
+
+  // 启动期按用户偏好强制单实例；未拿到锁时立即退出当前进程
+  static Future<void> enforceIfEnabled(List<String> arguments) async {
+    if (!_isSupportedPlatform) return;
 
     var enabled = false;
     try {
@@ -29,115 +36,103 @@ class SingleInstance {
     }
     if (!enabled) return;
 
+    var acquired = true;
     try {
-      if (_claimMutex()) return;
+      acquired = Application.instance.requestSingleInstanceLock(
+        _identifier,
+        arguments,
+      );
     } catch (_) {
       // 无法判断时按首个实例继续
       return;
     }
 
-    try {
-      _focusExistingWindow();
-    } catch (_) {
-      // 聚焦失败也直接退出
+    if (!acquired) {
+      exit(0);
     }
-    exit(0);
+    _ensureListenerAttached();
   }
 
-  // 在设置中开启单实例时调用
-  static void claim() {
-    if (!Platform.isWindows || _mutexHandle != 0) return;
+  // 绑定第二实例唤起回调；传 `null` 时解绑并释放监听
+  static void setSecondInstanceHandler(SecondInstanceHandler? handler) {
+    _onSecondInstance = handler;
+    if (!_isSupportedPlatform) return;
+
+    if (handler == null) {
+      _detachListener();
+      return;
+    }
+
     try {
-      _claimMutex();
+      if (Application.instance.hasSingleInstanceLock()) {
+        _ensureListenerAttached();
+      }
+    } catch (_) {
+      // 忽略测试环境等不支持场景
+    }
+
+    final pending = _pendingActivation;
+    if (pending != null) {
+      _pendingActivation = null;
+      handler(pending.arguments, pending.workingDirectory);
+    }
+  }
+
+  static bool claim() {
+    if (!_isSupportedPlatform) return false;
+    try {
+      final acquired = Application.instance.requestSingleInstanceLock(
+        _identifier,
+        const [],
+      );
+      if (acquired && _onSecondInstance != null) {
+        _ensureListenerAttached();
+      }
+      return acquired;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static void release() {
+    if (!_isSupportedPlatform) return;
+    _pendingActivation = null;
+    _detachListener();
+    try {
+      Application.instance.releaseSingleInstanceLock();
     } catch (_) {
       //
     }
   }
 
-  // 尝试创建命名互斥量
-  // 返回 true 表示当前进程是首个实例
-  static bool _claimMutex() {
-    final kernel32 = DynamicLibrary.open('kernel32.dll');
-    final createMutex = kernel32
-        .lookupFunction<
-          IntPtr Function(Pointer<Void>, Int32, Pointer<Utf16>),
-          int Function(Pointer<Void>, int, Pointer<Utf16>)
-        >('CreateMutexW');
-    final getLastError = kernel32
-        .lookupFunction<Uint32 Function(), int Function()>('GetLastError');
-
-    final name = _mutexName.toNativeUtf16();
+  static void _ensureListenerAttached() {
+    if (_listenerId != null) return;
     try {
-      final handle = createMutex(nullptr, 0, name);
-      final alreadyExists = getLastError() == _errorAlreadyExists;
-      if (handle == 0) {
-        // 创建失败就按首个实例继续
-        return true;
-      }
-      _mutexHandle = handle;
-      return !alreadyExists;
-    } finally {
-      calloc.free(name);
+      _listenerId = Application.instance.addListener((event) {
+        if (event is! ApplicationSecondInstanceEvent) return;
+        final handler = _onSecondInstance;
+        if (handler != null) {
+          handler(event.arguments, event.workingDirectory);
+        } else {
+          _pendingActivation = (
+            arguments: event.arguments,
+            workingDirectory: event.workingDirectory,
+          );
+        }
+      });
+    } catch (_) {
+      _listenerId = null;
     }
   }
 
-  // 找到另一个实例的主窗口并恢复显示
-  static void _focusExistingWindow() {
-    final user32 = DynamicLibrary.open('user32.dll');
-    final kernel32 = DynamicLibrary.open('kernel32.dll');
-
-    final findWindowEx = user32
-        .lookupFunction<
-          IntPtr Function(IntPtr, IntPtr, Pointer<Utf16>, Pointer<Utf16>),
-          int Function(int, int, Pointer<Utf16>, Pointer<Utf16>)
-        >('FindWindowExW');
-    final getWindowThreadProcessId = user32
-        .lookupFunction<
-          Uint32 Function(IntPtr, Pointer<Uint32>),
-          int Function(int, Pointer<Uint32>)
-        >('GetWindowThreadProcessId');
-    final isIconic = user32
-        .lookupFunction<Int32 Function(IntPtr), int Function(int)>('IsIconic');
-    final showWindow = user32
-        .lookupFunction<Int32 Function(IntPtr, Int32), int Function(int, int)>(
-          'ShowWindow',
-        );
-    final setForegroundWindow = user32
-        .lookupFunction<Int32 Function(IntPtr), int Function(int)>(
-          'SetForegroundWindow',
-        );
-    final getCurrentProcessId = kernel32
-        .lookupFunction<Uint32 Function(), int Function()>(
-          'GetCurrentProcessId',
-        );
-
-    const win32WindowClass = 'FLUTTER_RUNNER_WIN32_WINDOW';
-    // SW_RESTORE = 9, SW_SHOW = 5
-    const swRestore = 9;
-    const swShow = 5;
-
-    final className = win32WindowClass.toNativeUtf16();
-    final title = kAppWindowTitle.toNativeUtf16();
-    final pidPointer = calloc<Uint32>();
+  static void _detachListener() {
+    final id = _listenerId;
+    if (id == null) return;
+    _listenerId = null;
     try {
-      final currentPid = getCurrentProcessId();
-      var childAfter = 0;
-      while (true) {
-        final hwnd = findWindowEx(0, childAfter, className, title);
-        if (hwnd == 0) break;
-
-        getWindowThreadProcessId(hwnd, pidPointer);
-        if (pidPointer.value != currentPid) {
-          showWindow(hwnd, isIconic(hwnd) != 0 ? swRestore : swShow);
-          setForegroundWindow(hwnd);
-          break;
-        }
-        childAfter = hwnd;
-      }
-    } finally {
-      calloc.free(className);
-      calloc.free(title);
-      calloc.free(pidPointer);
+      Application.instance.removeListener(id);
+    } catch (_) {
+      //
     }
   }
 }

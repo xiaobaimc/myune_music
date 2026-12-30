@@ -1,5 +1,4 @@
 use flutter_rust_bridge::frb;
-use serde::Serialize;
 use std::path::Path;
 
 use chardetng::EncodingDetector;
@@ -21,7 +20,7 @@ pub struct AudioInfoOptions {
     pub need_track_number: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 #[frb(non_opaque)]
 pub struct AudioInfo {
     pub title: Option<String>,

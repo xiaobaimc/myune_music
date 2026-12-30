@@ -13,16 +13,11 @@ lofty = "0.23.3"
 encoding_rs = "0.8"
 chardetng = "0.1"
 
-serde = { version = "1", features = ["derive"] }
-
-[target.'cfg(windows)'.dependencies.windows]
-version = "0.61.3"
-features = [
-    "Media_Playback",
-    "Storage",
-    "Storage_Streams",
-    "Storage_FileProperties"
-]
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

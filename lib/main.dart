@@ -19,7 +19,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:mpv_audio_kit/mpv_audio_kit.dart';
-import 'package:rxdart/rxdart.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tray_manager/tray_manager.dart'
     show
@@ -32,7 +31,6 @@ import 'package:tray_manager/tray_manager.dart'
         TrayIcon,
         TrayIconClickedEvent,
         TrayManager;
-import 'package:windows_taskbar/windows_taskbar.dart';
 
 import 'hot_keys.dart';
 import 'theme/theme_provider.dart';
@@ -50,14 +48,15 @@ import 'services/license_service.dart';
 import 'window/app_window.dart';
 import 'window/linux_window_helper.dart';
 import 'window/single_instance.dart';
+import 'window/taskbar_controller.dart';
 
 /// 当前窗口状态管理器，供 MaterialApp.builder 里上报 Flutter 视图尺寸用。
 WindowStateManager? _windowState;
 
-void main() async {
+void main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  await SingleInstance.enforceIfEnabled();
+  await SingleInstance.enforceIfEnabled(args);
 
   AppLicenses.register();
 
@@ -192,11 +191,7 @@ class MyApp extends StatefulWidget {
 class _MyAppState extends State<MyApp> {
   late PlaylistContentNotifier _playlistNotifier;
   SettingsProvider? _settingsProvider;
-  StreamSubscription<Duration>? _taskbarPositionSubscription;
-  StreamSubscription<bool>? _taskbarPlayingSubscription;
-  StreamSubscription<bool>? _taskbarCompletedSubscription;
-  bool _taskbarReady = false;
-  bool? _lastToolbarIsPlaying;
+  final TaskbarController _taskbarController = TaskbarController();
   bool _listenersBound = false;
 
   // nativeapi 的 TrayIcon 是独立对象，需要一直持有引用
@@ -219,15 +214,14 @@ class _MyAppState extends State<MyApp> {
     super.initState();
 
     _setupTray();
+    SingleInstance.setSecondInstanceHandler((_, _) => _showWindow());
 
-    // 确保窗口已经初始化
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (Platform.isWindows) {
-        // 等待窗口完全准备就绪后再初始化任务栏功能
-        await Future.delayed(const Duration(milliseconds: 100));
-        _taskbarReady = true; // 标记任务栏功能已准备就绪
-        _initializeThumbnailToolbar();
-        _initializeTaskbarProgress();
+    // 确保窗口已经初始化后再接入任务栏功能（Windows 缩略图按钮 + 进度条；Linux LauncherEntry 进度条）
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final settings = _settingsProvider;
+      if (settings != null) {
+        unawaited(_taskbarController.initialize(_playlistNotifier, settings));
       }
     });
 
@@ -275,6 +269,8 @@ class _MyAppState extends State<MyApp> {
         menu.addSeparator();
         _addTrayMenuItem(menu, '退出', () async {
           await _windowState?.flushPendingWindowSize();
+          _taskbarController.dispose();
+          SingleInstance.release();
           AppWindow.instance?.close();
           // exit 是为了确保即使有后台任务，进程也能立即结束
           exit(0);
@@ -350,181 +346,21 @@ class _MyAppState extends State<MyApp> {
     }
 
     _settingsProvider?.addListener(_onSettingsChanged);
+    _taskbarController.updateProviders(_playlistNotifier, nextSettingsProvider);
     _listenersBound = true;
   }
 
   void _onSettingsChanged() {
-    try {
-      final settings = _settingsProvider ?? context.read<SettingsProvider>();
-      if (!settings.showTaskbarProgress) {
-        // 当关闭任务栏进度显示时，立即重置进度条状态
-        if (Platform.isWindows && _taskbarReady) {
-          try {
-            WindowsTaskbar.setProgressMode(TaskbarProgressMode.noProgress);
-          } catch (_) {}
-        }
-      } else {
-        // 当开启任务栏进度显示时，根据当前播放状态设置进度条模式
-        if (Platform.isWindows && _taskbarReady) {
-          try {
-            if (_playlistNotifier.isPlaying) {
-              WindowsTaskbar.setProgressMode(TaskbarProgressMode.normal);
-            } else {
-              WindowsTaskbar.setProgressMode(TaskbarProgressMode.paused);
-            }
-          } catch (_) {}
-        }
-      }
-    } catch (e) {
-      debugPrint('_onSettingsChanged出现错误: $e');
-    }
+    _taskbarController.syncSettingsAndProgress();
   }
 
-  Future<void> _initializeThumbnailToolbar() async {
-    if (!_taskbarReady) return;
-
-    try {
-      final isPlaying = _playlistNotifier.isPlaying;
-      _lastToolbarIsPlaying = isPlaying;
-
-      WindowsTaskbar.setWindowTitle('MyuneMusic');
-      await WindowsTaskbar.setThumbnailToolbar([
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon('assets/images/icon/prev.ico'),
-          '上一首',
-          _playlistNotifier.playPrevious,
-        ),
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon(
-            isPlaying
-                ? 'assets/images/icon/pause.ico'
-                : 'assets/images/icon/play.ico',
-          ),
-          isPlaying ? '暂停' : '播放',
-          isPlaying ? _playlistNotifier.pause : _playlistNotifier.play,
-        ),
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon('assets/images/icon/next.ico'),
-          '下一首',
-          _playlistNotifier.playNext,
-        ),
-      ]);
-
-      // 初始化任务栏进度模式
-      await WindowsTaskbar.setProgressMode(TaskbarProgressMode.normal);
-    } catch (e) {
-      _lastToolbarIsPlaying = null;
-      debugPrint('_initializeThumbnailToolbar出现错误: $e');
-    }
-  }
-
-  Future<void> _updateThumbnailToolbar() async {
-    if (!_taskbarReady) return;
-
-    final isPlaying = _playlistNotifier.isPlaying;
-    // 仅在播放/暂停状态真正变化时才刷新任务栏缩略图按钮，避免每次 notifyListeners 都触发跨进程 IPC
-    if (_lastToolbarIsPlaying == isPlaying) return;
-    _lastToolbarIsPlaying = isPlaying;
-
-    try {
-      await WindowsTaskbar.setThumbnailToolbar([
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon('assets/images/icon/prev.ico'),
-          '上一首',
-          _playlistNotifier.playPrevious,
-        ),
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon(
-            isPlaying
-                ? 'assets/images/icon/pause.ico'
-                : 'assets/images/icon/play.ico',
-          ),
-          isPlaying ? '暂停' : '播放',
-          isPlaying ? _playlistNotifier.pause : _playlistNotifier.play,
-        ),
-        ThumbnailToolbarButton(
-          ThumbnailToolbarAssetIcon('assets/images/icon/next.ico'),
-          '下一首',
-          _playlistNotifier.playNext,
-        ),
-      ]);
-    } catch (e) {
-      _lastToolbarIsPlaying = null;
-      // debugPrint('_updateThumbnailToolbar出现错误: $e');
-    }
-  }
-
-  Future<void> _initializeTaskbarProgress() async {
-    final settings = _settingsProvider ?? context.read<SettingsProvider>();
-
-    // 监听播放进度变化以更新任务栏进度
-    _taskbarPositionSubscription = _playlistNotifier.mediaPlayer.stream.position
-        .throttleTime(const Duration(milliseconds: 500))
-        .listen((position) async {
-          if (!_taskbarReady || !settings.showTaskbarProgress) return;
-
-          final bool isVisible = AppWindow.instance?.isVisible ?? false;
-          if (!isVisible) return;
-
-          try {
-            final duration = _playlistNotifier.totalDuration;
-            if (duration != Duration.zero) {
-              final progress =
-                  (position.inMilliseconds / duration.inMilliseconds * 100)
-                      .round();
-              WindowsTaskbar.setProgress(progress.clamp(0, 100), 100);
-            }
-          } catch (_) {}
-        });
-
-    // 监听播放状态变化
-    _taskbarPlayingSubscription = _playlistNotifier.mediaPlayer.stream.playing
-        .listen((playing) async {
-          if (!_taskbarReady || !settings.showTaskbarProgress) {
-            // 当关闭任务栏进度显示时，重置进度条状态
-            try {
-              WindowsTaskbar.setProgressMode(TaskbarProgressMode.noProgress);
-            } catch (_) {}
-            return;
-          }
-
-          final bool isVisible = AppWindow.instance?.isVisible ?? false;
-          if (!isVisible) return;
-
-          try {
-            WindowsTaskbar.setProgressMode(
-              playing ? TaskbarProgressMode.normal : TaskbarProgressMode.paused,
-            );
-          } catch (_) {}
-        });
-
-    // 监听播放完成
-    _taskbarCompletedSubscription = _playlistNotifier
-        .mediaPlayer
-        .stream
-        .completed
-        .listen((completed) async {
-          if (!_taskbarReady || !settings.showTaskbarProgress) {
-            // 当关闭任务栏进度显示时，重置进度条状态
-            try {
-              WindowsTaskbar.setProgressMode(TaskbarProgressMode.noProgress);
-            } catch (_) {}
-            return;
-          }
-
-          final bool isVisible = AppWindow.instance?.isVisible ?? false;
-          if (!isVisible) return;
-
-          if (completed) {
-            try {
-              WindowsTaskbar.setProgress(0, 100);
-            } catch (_) {}
-          }
-        });
+  void _updateThumbnailToolbar() {
+    _taskbarController.syncPlayingToolbar();
   }
 
   @override
   void dispose() {
+    SingleInstance.setSecondInstanceHandler(null);
     _cancelLinuxShowNudge();
     _windowState?.dispose();
     _trayIcon?.dispose();
@@ -532,9 +368,7 @@ class _MyAppState extends State<MyApp> {
     _trayMenu?.dispose();
     _trayMenu = null;
     _trayMenuItems.clear();
-    _taskbarPositionSubscription?.cancel();
-    _taskbarPlayingSubscription?.cancel();
-    _taskbarCompletedSubscription?.cancel();
+    _taskbarController.dispose();
     if (_listenersBound) {
       if (Platform.isWindows) {
         _playlistNotifier.removeListener(_updateThumbnailToolbar);

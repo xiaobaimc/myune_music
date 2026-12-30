@@ -45,8 +45,8 @@ dependencies:
   scrollable_positioned_list: ^0.3.8
   url_launcher: ^6.3.1
   tray_manager: ^0.9.2
-  windows_taskbar: ^1.1.2
-  ffi: ^2.1.0
+  nativeapi: ^0.6.4
+  nativeapi_flutter: ^0.6.4
   pinyin: ^3.3.0
   # flutter_web_scroll: ^1.0.1
   markdown_widget: ^2.3.2+8
@@ -114,10 +114,10 @@ flutter:
     - assets/images/icon/icon.png
     - assets/images/icon/tray_icon.ico
     - assets/images/icon/logo.png
-    - assets/images/icon/prev.ico
-    - assets/images/icon/play.ico
-    - assets/images/icon/pause.ico
-    - assets/images/icon/next.ico
+    - assets/images/icon/prev.png
+    - assets/images/icon/play.png
+    - assets/images/icon/pause.png
+    - assets/images/icon/next.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:

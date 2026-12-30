@@ -559,6 +559,7 @@ class SettingsProvider with ChangeNotifier {
   }
 
   void setShowTaskbarProgress(bool value) async {
+    if (_showTaskbarProgress == value) return;
     _showTaskbarProgress = value;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
@@ -641,9 +642,12 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kSingleInstancePrefsKey, value);
-    // 开启后让当前实例立即持有互斥量，无需重启即可生效
+    if (_singleInstance != value) return;
+    // 开启后让当前实例立即持有单实例锁，关闭后立即释放锁，无需重启即可生效
     if (value) {
       SingleInstance.claim();
+    } else {
+      SingleInstance.release();
     }
   }
 

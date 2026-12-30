@@ -98,16 +98,24 @@ class _PersonalizationTabState extends State<PersonalizationTab> {
           ),
         ),
 
-        if (Platform.isWindows)
+        if (Platform.isWindows || Platform.isLinux)
           SwitchListTile(
-            title: const Text('在任务栏显示播放进度'),
+            title: Row(
+              children: [
+                const Text('在任务栏显示播放进度'),
+                if (Platform.isLinux) ...const [
+                  SizedBox(width: 4),
+                  InfoIcon('需要桌面环境支持（如 KDE Plasma、GNOME Dash to Dock）'),
+                ],
+              ],
+            ),
             value: settings.showTaskbarProgress,
             onChanged: (value) {
               context.read<SettingsProvider>().setShowTaskbarProgress(value);
             },
           ),
         // 单实例运行
-        if (Platform.isWindows)
+        if (Platform.isWindows || Platform.isLinux)
           SwitchListTile(
             title: const Row(
               children: [
