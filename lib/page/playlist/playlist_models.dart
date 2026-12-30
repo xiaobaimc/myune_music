@@ -3,6 +3,8 @@ import 'package:uuid/uuid.dart';
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
+import '../../lyrics/lyric_display_models.dart';
+
 const Object _unset = Object();
 
 class Song {
@@ -208,6 +210,12 @@ class LyricLine {
   final Duration? endTime;
   final List<String> texts;
 
+  // 与 texts 一一对应的轨道角色；为 null 时表示普通 LRC（无法区分原文/翻译/注音）
+  final List<LyricTextRole>? textRoles;
+
+  // 与 texts 一一对应的 BCP-47 语言标签（主要用于 TTML 多语言翻译与注音）
+  final List<String?>? textLanguages;
+
   final List<List<LyricToken>>? tokens;
 
   // 为 null 时表示无卡拉OK行
@@ -226,6 +234,8 @@ class LyricLine {
     required this.timestamp,
     this.endTime,
     required this.texts,
+    this.textRoles,
+    this.textLanguages,
     this.tokens,
     this.karaokeTextIndices,
     this.isInterlude = false,
@@ -235,6 +245,10 @@ class LyricLine {
   });
 
   bool get isKaraoke => tokens != null && tokens!.isNotEmpty;
+
+  // 是否携带完整的结构化轨道角色信息
+  bool get hasStructuredRoles =>
+      textRoles != null && textRoles!.length == texts.length;
 
   // 包含前置背景人声在内的最早开始时间
   Duration get effectiveStartTime {
@@ -278,12 +292,16 @@ class LyricLine {
     Duration? timestamp,
     Duration? endTime,
     List<String>? texts,
+    List<LyricTextRole>? textRoles,
+    List<String?>? textLanguages,
     List<List<LyricToken>>? tokens,
     List<int>? karaokeTextIndices,
     bool? isInterlude,
     Duration? interludeDuration,
     bool? isDuet,
     List<LyricLine>? backgroundVocals,
+    bool clearTextRoles = false,
+    bool clearTextLanguages = false,
     bool clearTokens = false,
     bool clearKaraokeTextIndices = false,
   }) {
@@ -291,6 +309,10 @@ class LyricLine {
       timestamp: timestamp ?? this.timestamp,
       endTime: endTime ?? this.endTime,
       texts: texts ?? this.texts,
+      textRoles: clearTextRoles ? null : (textRoles ?? this.textRoles),
+      textLanguages: clearTextLanguages
+          ? null
+          : (textLanguages ?? this.textLanguages),
       tokens: clearTokens ? null : (tokens ?? this.tokens),
       karaokeTextIndices: clearKaraokeTextIndices
           ? null

@@ -1,12 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
 
+import '../../lyrics/lyric_display_models.dart';
 import '../../lyrics/lyric_source.dart';
 import '../../window/single_instance.dart';
 
@@ -22,6 +23,7 @@ class SettingsProvider with ChangeNotifier {
   static const _volumeDownHotKeyKey = 'volumeDownHotKey';
 
   static const _prefsKey = 'maxLinesPerLyric';
+  static const _enabledLyricRolesKey = 'enabledLyricRoles';
   static const _fontSizeKey = 'fontSize';
   static const _lyricAlignmentKey = 'lyricAlignment';
   static const _useBlurBackgroundKey = 'useBlurBackground'; // 模糊背景设置的 key
@@ -85,6 +87,7 @@ class SettingsProvider with ChangeNotifier {
   static const double maxPlaylistSidebarWidth = 420.0;
 
   int _maxLinesPerLyric = 2;
+  Set<LyricTextRole> _enabledLyricRoles = LyricTextRole.defaultEnabled;
   double _fontSize = 22.0; // 默认字体大小
   TextAlign _lyricAlignment = TextAlign.center; // 默认居中对齐
   bool _useBlurBackground = true; // 默认启用模糊背景
@@ -147,6 +150,7 @@ class SettingsProvider with ChangeNotifier {
   List<String> _artistSeparators = [';', '、', '；', '，', ','];
 
   int get maxLinesPerLyric => _maxLinesPerLyric;
+  Set<LyricTextRole> get enabledLyricRoles => _enabledLyricRoles;
   double get fontSize => _fontSize;
   TextAlign get lyricAlignment => _lyricAlignment;
   bool get useBlurBackground => _useBlurBackground; // 获取模糊背景设置
@@ -257,6 +261,32 @@ class SettingsProvider with ChangeNotifier {
   Future<void> _loadFromPrefs() async {
     final prefs = await SharedPreferences.getInstance();
     _maxLinesPerLyric = prefs.getInt(_prefsKey) ?? 2;
+    final savedLyricRoles = prefs.getStringList(_enabledLyricRolesKey);
+    if (savedLyricRoles != null) {
+      final parsedRoles = savedLyricRoles
+          .map(LyricTextRole.fromId)
+          .whereType<LyricTextRole>()
+          .toSet();
+      if (parsedRoles.isNotEmpty) {
+        _enabledLyricRoles = Set<LyricTextRole>.unmodifiable(parsedRoles);
+      }
+    } else {
+      // 首次升级迁移：根据旧版 maxLinesPerLyric 推导初始勾选，保持升级前后显示一致
+      if (_maxLinesPerLyric <= 1) {
+        _enabledLyricRoles = const <LyricTextRole>{LyricTextRole.original};
+      } else if (_maxLinesPerLyric == 2) {
+        _enabledLyricRoles = const <LyricTextRole>{
+          LyricTextRole.original,
+          LyricTextRole.translation,
+        };
+      } else {
+        _enabledLyricRoles = const <LyricTextRole>{
+          LyricTextRole.original,
+          LyricTextRole.translation,
+          LyricTextRole.phonetic,
+        };
+      }
+    }
     _fontSize = prefs.getDouble(_fontSizeKey) ?? 20.0;
     _useBlurBackground = prefs.getBool(_useBlurBackgroundKey) ?? true;
     _useDynamicColor = prefs.getBool(_useDynamicColorKey) ?? true; // 加载动态颜色设置
@@ -386,6 +416,19 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_prefsKey, value);
+  }
+
+  void setEnabledLyricRoles(Set<LyricTextRole> roles) async {
+    if (roles.isEmpty) return;
+    final normalized = Set<LyricTextRole>.unmodifiable(roles);
+    if (setEquals(_enabledLyricRoles, normalized)) return;
+    _enabledLyricRoles = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      _enabledLyricRolesKey,
+      LyricTextRole.toOrderedIds(normalized),
+    );
   }
 
   void setFontSize(double size) async {

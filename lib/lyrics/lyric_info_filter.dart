@@ -1,6 +1,7 @@
 // 参阅： https://github.com/WXRIW/Lyricify-Lyrics-Helper
 
 import '../page/playlist/playlist_models.dart';
+import 'lyric_display_models.dart';
 
 // 用于辅助判定歌词元信息行的曲目元数据
 class LyricTrackMetadata {
@@ -450,7 +451,7 @@ class LyricInfoFilter {
     return scoreInstrumentalNotice(text) >= 4;
   }
 
-  // 按被剔除的子行下标重建 LyricLine，并同步维护 tokens 与 karaokeTextIndices 的下标对应关系
+  // 按被剔除的子行下标重建 LyricLine，并同步维护 textRoles、textLanguages、tokens 与 karaokeTextIndices 的下标对应关系
   static LyricLine? _rebuildLineWithoutIndices(
     LyricLine line,
     Set<int> indicesToRemove,
@@ -458,12 +459,24 @@ class LyricInfoFilter {
     if (indicesToRemove.isEmpty) return line;
 
     final newTexts = <String>[];
+    final List<LyricTextRole>? newTextRoles = line.textRoles != null
+        ? <LyricTextRole>[]
+        : null;
+    final List<String?>? newTextLanguages = line.textLanguages != null
+        ? <String?>[]
+        : null;
     final indexMap = <int, int>{};
 
     for (int i = 0; i < line.texts.length; i++) {
       if (indicesToRemove.contains(i)) continue;
       indexMap[i] = newTexts.length;
       newTexts.add(line.texts[i]);
+      if (newTextRoles != null && i < line.textRoles!.length) {
+        newTextRoles.add(line.textRoles![i]);
+      }
+      if (newTextLanguages != null && i < line.textLanguages!.length) {
+        newTextLanguages.add(line.textLanguages![i]);
+      }
     }
 
     List<List<LyricToken>>? newTokens;
@@ -504,6 +517,10 @@ class LyricInfoFilter {
 
     return line.copyWith(
       texts: newTexts,
+      textRoles: newTextRoles,
+      clearTextRoles: newTextRoles == null,
+      textLanguages: newTextLanguages,
+      clearTextLanguages: newTextLanguages == null,
       tokens: newTokens,
       clearTokens: newTokens == null,
       karaokeTextIndices: newKaraokeIndices,

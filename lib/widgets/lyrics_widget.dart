@@ -8,6 +8,7 @@ import 'package:flutter/physics.dart';
 import 'package:provider/provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
+import '../lyrics/lyric_display_models.dart';
 import '../page/playlist/playlist_models.dart';
 import '../page/setting/settings_provider.dart';
 import '../page/playlist/playlist_content_notifier.dart';
@@ -42,7 +43,10 @@ class LyricsWidget extends StatefulWidget {
   final LyricCredits? credits;
   final int currentIndex;
   final Set<int>? activeIndices;
-  final int maxLinesPerLyric; // 最大行数
+  final int maxLinesPerLyric; // 普通 LRC 最大行数
+  final Set<LyricTextRole> enabledLyricRoles; // 结构化歌词勾选轨道
+  final Set<String>? selectedTranslationLanguages; // TTML 选定翻译语言集合
+  final Set<String>? selectedPhoneticLanguages; // TTML 选定注音语言集合
   final Function(int index)? onTapLine;
 
   const LyricsWidget({
@@ -52,6 +56,9 @@ class LyricsWidget extends StatefulWidget {
     required this.currentIndex,
     this.activeIndices,
     this.maxLinesPerLyric = 1,
+    this.enabledLyricRoles = LyricTextRole.defaultEnabled,
+    this.selectedTranslationLanguages,
+    this.selectedPhoneticLanguages,
     this.onTapLine,
   });
 
@@ -69,6 +76,9 @@ class _LyricsWidgetState extends State<LyricsWidget>
   double? _lastFontSize;
   TextAlign? _lastAlignment;
   int? _lastMaxLinesPerLyric;
+  Set<LyricTextRole>? _lastEnabledLyricRoles;
+  Set<String>? _lastSelectedTranslationLanguages;
+  Set<String>? _lastSelectedPhoneticLanguages;
   double? _lastLyricVerticalSpacing;
   int? _lastLyricFontWeight;
   bool? _lastAddLyricPadding;
@@ -886,11 +896,22 @@ class _LyricsWidgetState extends State<LyricsWidget>
       }
 
       final bgRows = <Widget>[];
-      final int count = math.min(bg.texts.length, maxBgLines);
-      for (int i = 0; i < count; i++) {
+      final List<int> visibleBgIndices = bg.hasStructuredRoles
+          ? resolveVisibleSubLineIndices(
+              bg,
+              enabledRoles: widget.enabledLyricRoles,
+              selectedTranslationLanguages: widget.selectedTranslationLanguages,
+              selectedPhoneticLanguages: widget.selectedPhoneticLanguages,
+              fallbackMaxLines: maxBgLines,
+            )
+          : [for (int i = 0; i < math.min(bg.texts.length, maxBgLines); i++) i];
+
+      for (int pos = 0; pos < visibleBgIndices.length; pos++) {
+        final int i = visibleBgIndices[pos];
         final int? tokenGroupIdx = bgTokenMap[i];
-        final bool isSecondary =
-            i > 0 || (tokenGroupIdx != null && tokenGroupIdx > 0);
+        final bool isSecondary = bg.hasStructuredRoles
+            ? pos > 0
+            : (i > 0 || (tokenGroupIdx != null && tokenGroupIdx > 0));
 
         final Widget rowWidget;
         if (tokenGroupIdx != null) {
@@ -939,7 +960,7 @@ class _LyricsWidgetState extends State<LyricsWidget>
           );
         }
 
-        if (i > 0) {
+        if (pos > 0) {
           bgRows.add(const SizedBox(height: 3));
         }
         bgRows.add(rowWidget);
@@ -1162,6 +1183,86 @@ class _LyricsWidgetState extends State<LyricsWidget>
 
     if (line.isInterlude) {
       // 间奏逻辑延后到最后处理，因为它需要直接包裹整个 Padding
+    } else if (line.hasStructuredRoles) {
+      // 结构化歌词（AWLRC / KRC / QRC / YRC / TTML / 网络歌词）：按勾选角色与选定语言过滤
+      final Map<int, int> textIndexToTokenGroup = {};
+      if (line.isKaraoke && line.karaokeTextIndices != null) {
+        for (int k = 0; k < line.karaokeTextIndices!.length; k++) {
+          final int textIndex = line.karaokeTextIndices![k];
+          if (textIndex >= 0 && k < line.tokens!.length) {
+            textIndexToTokenGroup[textIndex] = k;
+          }
+        }
+      }
+
+      final List<int> visibleIndices = resolveVisibleSubLineIndices(
+        line,
+        enabledRoles: widget.enabledLyricRoles,
+        selectedTranslationLanguages: widget.selectedTranslationLanguages,
+        selectedPhoneticLanguages: widget.selectedPhoneticLanguages,
+        fallbackMaxLines: maxAllowed,
+      );
+
+      for (int pos = 0; pos < visibleIndices.length; pos++) {
+        final int i = visibleIndices[pos];
+        final int? tokenGroupIndex = textIndexToTokenGroup[i];
+        // 首条可见行采用主样式（隐藏原文仅看翻译/注音时依然保持清晰主字号与高亮）
+        final bool isSecondaryLine = pos > 0;
+
+        final Widget lineWidget;
+        if (tokenGroupIndex != null && (isActive || isExiting)) {
+          final List<LyricToken> tokens = line.tokens![tokenGroupIndex];
+          lineWidget = AnimatedLyricBlur(
+            targetSigma: blurSigma,
+            duration: blurDuration,
+            curve: blurCurve,
+            delay: blurDelay,
+            builder: (double sigma) => withHighlight(
+              (double factor) => _buildMultiLineKaraokeRichText(
+                [tokens],
+                fontSize,
+                fontWeight,
+                factor,
+                colorScheme,
+                textAlign: effectiveAlignment,
+                forceSecondary: isSecondaryLine,
+                enableFloating: enableFloating,
+                blurSigma: sigma,
+              ),
+            ),
+          );
+        } else {
+          final String displayText = tokenGroupIndex != null
+              ? KaraokeLineText.displayTextOf(line.tokens![tokenGroupIndex])
+              : line.texts[i];
+          lineWidget = AnimatedLyricBlur(
+            targetSigma: blurSigma,
+            duration: blurDuration,
+            curve: blurCurve,
+            delay: blurDelay,
+            builder: (double sigma) => withHighlight(
+              (double factor) => _buildStaticLyricText(
+                text: displayText,
+                lyricAlignment: effectiveAlignment,
+                style: _lyricTextStyle(
+                  highlightFactor: factor,
+                  isSecondaryLine: isSecondaryLine,
+                  fontSize: fontSize,
+                  fontWeight: fontWeight,
+                  colorScheme: colorScheme,
+                  blurSigma: sigma,
+                ),
+              ),
+            ),
+          );
+        }
+
+        if (pos > 0) {
+          columnChildren.add(const SizedBox(height: 6));
+        }
+        renderedLines++;
+        columnChildren.add(lineWidget);
+      }
     } else if (line.isKaraoke && line.karaokeTextIndices != null) {
       // 有精确索引映射时按 texts 顺序遍历，逐行判断类型
       // 解析器用 -1 标记"有 tokens 但没有对应 texts 行"的 token 组
@@ -1317,8 +1418,10 @@ class _LyricsWidgetState extends State<LyricsWidget>
       }
     }
 
-    // 追加翻译行仅适用于旧格式兼容路径
-    if (line.karaokeTextIndices == null) {
+    // 追加翻译行仅适用于普通 LRC 旧格式兼容路径
+    if (!line.isInterlude &&
+        !line.hasStructuredRoles &&
+        line.karaokeTextIndices == null) {
       final int karaokeCount = (line.tokens != null) ? line.tokens!.length : 0;
       final int translationStartIndex = (karaokeCount > 0 ? karaokeCount : 1);
 
@@ -1648,6 +1751,13 @@ class _LyricsWidgetState extends State<LyricsWidget>
       widget.lyrics,
       widget.credits,
       widget.maxLinesPerLyric,
+      Object.hashAllUnordered(widget.enabledLyricRoles),
+      widget.selectedTranslationLanguages == null
+          ? 0
+          : Object.hashAllUnordered(widget.selectedTranslationLanguages!),
+      widget.selectedPhoneticLanguages == null
+          ? 0
+          : Object.hashAllUnordered(widget.selectedPhoneticLanguages!),
       _hasDuetLines,
       maxWidth,
       fontSize,
@@ -1924,6 +2034,15 @@ class _LyricsWidgetState extends State<LyricsWidget>
             _lastFontSize != fontSize ||
             _lastAlignment != lyricAlignment ||
             _lastMaxLinesPerLyric != widget.maxLinesPerLyric ||
+            !setEquals(_lastEnabledLyricRoles, widget.enabledLyricRoles) ||
+            !setEquals(
+              _lastSelectedTranslationLanguages,
+              widget.selectedTranslationLanguages,
+            ) ||
+            !setEquals(
+              _lastSelectedPhoneticLanguages,
+              widget.selectedPhoneticLanguages,
+            ) ||
             _lastLyricVerticalSpacing != lyricVerticalSpacing ||
             _lastLyricFontWeight != lyricFontWeightValue ||
             _lastAddLyricPadding != addLyricPadding;
@@ -1934,6 +2053,17 @@ class _LyricsWidgetState extends State<LyricsWidget>
           _lastFontSize = fontSize;
           _lastAlignment = lyricAlignment;
           _lastMaxLinesPerLyric = widget.maxLinesPerLyric;
+          _lastEnabledLyricRoles = Set<LyricTextRole>.from(
+            widget.enabledLyricRoles,
+          );
+          _lastSelectedTranslationLanguages =
+              widget.selectedTranslationLanguages == null
+              ? null
+              : Set<String>.from(widget.selectedTranslationLanguages!);
+          _lastSelectedPhoneticLanguages =
+              widget.selectedPhoneticLanguages == null
+              ? null
+              : Set<String>.from(widget.selectedPhoneticLanguages!);
           _lastLyricVerticalSpacing = lyricVerticalSpacing;
           _lastLyricFontWeight = lyricFontWeightValue;
           _lastAddLyricPadding = addLyricPadding;
@@ -2613,6 +2743,9 @@ class LyricsView extends StatelessWidget {
       context,
       listen: true,
     );
+    final enabledLyricRoles = context.select<SettingsProvider, Set<LyricTextRole>>(
+      (s) => s.enabledLyricRoles,
+    );
 
     // 使用StreamBuilder监听播放状态与活跃行集合变化，但不是用于直接驱动逐帧动画
     return StreamBuilder<bool>(
@@ -2635,6 +2768,11 @@ class LyricsView extends StatelessWidget {
               currentIndex: currentLyricLineIndex,
               activeIndices: activeIndices,
               maxLinesPerLyric: maxLinesPerLyric,
+              enabledLyricRoles: enabledLyricRoles,
+              selectedTranslationLanguages:
+                  playlistNotifier.effectiveTranslationLanguages,
+              selectedPhoneticLanguages:
+                  playlistNotifier.effectivePhoneticLanguages,
               onTapLine: onTapLine,
             );
 

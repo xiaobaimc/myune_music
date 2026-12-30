@@ -19,8 +19,10 @@ import 'fetcher/netease_fetcher.dart';
 import 'fetcher/kugou_fetcher.dart';
 import 'fetcher/qqmusic_fetcher.dart';
 // import 'fetcher/amll_fetcher.dart';
+import 'lyric_display_models.dart';
 import 'lyric_info_filter.dart';
 import 'lyric_source.dart';
+import 'parser/awlrc_parser.dart';
 import 'parser/krc_parser.dart';
 import 'parser/lyric_converter.dart';
 import 'parser/parsed_models.dart';
@@ -39,6 +41,7 @@ class LyricsHandler {
   final QQMusicFetcher _qqmusicFetcher = QQMusicFetcher();
   // final AmllFetcher _amllFetcher = AmllFetcher();
 
+  final AwlrcParser _awlrcParser = AwlrcParser();
   final KrcParser _krcParser = KrcParser();
   final QrcParser _qrcParser = QrcParser();
   final YrcParser _yrcParser = YrcParser();
@@ -48,6 +51,11 @@ class LyricsHandler {
   List<LyricLine> _currentLyrics = [];
   LyricCredits _rawLyricsCredits = const LyricCredits();
   LyricCredits _currentLyricsCredits = const LyricCredits();
+  LyricFormatKind _rawFormatKind = LyricFormatKind.none;
+  String? _rawPrimaryLanguage;
+  LyricTrackInfo _lyricTrackInfo = const LyricTrackInfo.empty();
+  Set<String>? _selectedTranslationLanguages;
+  Set<String>? _selectedPhoneticLanguages;
   int _currentLyricLineIndex = -1;
   Set<int> _playingLyricLineIndices = const <int>{};
   Set<int> _activeLyricLineIndices = const <int>{};
@@ -80,6 +88,88 @@ class LyricsHandler {
 
   List<LyricLine> get currentLyrics => _currentLyrics;
   LyricCredits get currentLyricsCredits => _currentLyricsCredits;
+  LyricTrackInfo get lyricTrackInfo => _lyricTrackInfo;
+  bool get isTranslationLanguageAuto => _selectedTranslationLanguages == null;
+  bool get isPhoneticLanguageAuto => _selectedPhoneticLanguages == null;
+
+  Set<String> get effectiveTranslationLanguages {
+    if (_selectedTranslationLanguages != null) {
+      return _selectedTranslationLanguages!;
+    }
+    final def = _lyricTrackInfo.defaultTranslationLanguage;
+    return def != null
+        ? Set<String>.unmodifiable(<String>{def})
+        : const <String>{};
+  }
+
+  Set<String> get effectivePhoneticLanguages {
+    if (_selectedPhoneticLanguages != null) {
+      return _selectedPhoneticLanguages!;
+    }
+    final def = _lyricTrackInfo.defaultPhoneticLanguage;
+    return def != null
+        ? Set<String>.unmodifiable(<String>{def})
+        : const <String>{};
+  }
+
+  void toggleTranslationLanguage(String langKey) {
+    final availableKeys = <String>{
+      for (final opt in _lyricTrackInfo.translationLanguages) opt.key,
+    };
+    if (!availableKeys.contains(langKey)) return;
+
+    final next = Set<String>.from(effectiveTranslationLanguages);
+    if (next.contains(langKey)) {
+      if (next.length <= 1) return;
+      next.remove(langKey);
+    } else {
+      next.add(langKey);
+    }
+
+    final frozen = Set<String>.unmodifiable(next);
+    if (_selectedTranslationLanguages != null &&
+        setEquals(_selectedTranslationLanguages, frozen)) {
+      return;
+    }
+    _selectedTranslationLanguages = frozen;
+    _notifyListeners();
+  }
+
+  void resetTranslationLanguagesToAuto() {
+    if (_selectedTranslationLanguages == null) return;
+    _selectedTranslationLanguages = null;
+    _notifyListeners();
+  }
+
+  void togglePhoneticLanguage(String langKey) {
+    final availableKeys = <String>{
+      for (final opt in _lyricTrackInfo.phoneticLanguages) opt.key,
+    };
+    if (!availableKeys.contains(langKey)) return;
+
+    final next = Set<String>.from(effectivePhoneticLanguages);
+    if (next.contains(langKey)) {
+      if (next.length <= 1) return;
+      next.remove(langKey);
+    } else {
+      next.add(langKey);
+    }
+
+    final frozen = Set<String>.unmodifiable(next);
+    if (_selectedPhoneticLanguages != null &&
+        setEquals(_selectedPhoneticLanguages, frozen)) {
+      return;
+    }
+    _selectedPhoneticLanguages = frozen;
+    _notifyListeners();
+  }
+
+  void resetPhoneticLanguagesToAuto() {
+    if (_selectedPhoneticLanguages == null) return;
+    _selectedPhoneticLanguages = null;
+    _notifyListeners();
+  }
+
   int get currentLyricLineIndex => _currentLyricLineIndex;
   Set<int> get activeLyricLineIndices => _activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricLineIndexController.stream;
@@ -102,11 +192,54 @@ class LyricsHandler {
     _releaseLockedLyricLine();
     _currentLyrics = _processRawLyrics(_rawLyrics);
     _currentLyricsCredits = _resolveVisibleCredits();
+    _refreshTrackInfo();
     _currentLyricLineIndex = -1;
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
     _notifyListeners();
     updateLyricLine(_lastKnownPosition);
+  }
+
+  void _refreshTrackInfo() {
+    _lyricTrackInfo = LyricTrackInfo.analyze(
+      _currentLyrics,
+      formatKind: _currentLyrics.isEmpty
+          ? LyricFormatKind.none
+          : _rawFormatKind,
+      primarySongLanguage: _rawPrimaryLanguage,
+    );
+
+    if (_selectedTranslationLanguages != null) {
+      final validKeys = <String>{
+        for (final opt in _lyricTrackInfo.translationLanguages) opt.key,
+      };
+      final pruned = _selectedTranslationLanguages!
+          .where(validKeys.contains)
+          .toSet();
+      _selectedTranslationLanguages = pruned.isEmpty
+          ? null
+          : Set<String>.unmodifiable(pruned);
+    }
+
+    if (_selectedPhoneticLanguages != null) {
+      final validKeys = <String>{
+        for (final opt in _lyricTrackInfo.phoneticLanguages) opt.key,
+      };
+      final pruned = _selectedPhoneticLanguages!
+          .where(validKeys.contains)
+          .toSet();
+      _selectedPhoneticLanguages = pruned.isEmpty
+          ? null
+          : Set<String>.unmodifiable(pruned);
+    }
+  }
+
+  void _resetTrackMetadata() {
+    _rawFormatKind = LyricFormatKind.none;
+    _rawPrimaryLanguage = null;
+    _lyricTrackInfo = const LyricTrackInfo.empty();
+    _selectedTranslationLanguages = null;
+    _selectedPhoneticLanguages = null;
   }
 
   LyricCredits _resolveVisibleCredits() {
@@ -135,12 +268,19 @@ class LyricsHandler {
   void _applyLoadedRawLyrics(
     List<LyricLine> rawLines, {
     LyricCredits credits = const LyricCredits(),
+    required LyricFormatKind formatKind,
+    String? primaryLanguage,
   }) {
     if (rawLines.isEmpty) return;
     _rawLyrics = rawLines;
     _rawLyricsCredits = credits;
+    _rawFormatKind = formatKind;
+    _rawPrimaryLanguage = primaryLanguage;
+    _selectedTranslationLanguages = null;
+    _selectedPhoneticLanguages = null;
     _currentLyrics = _processRawLyrics(rawLines);
     _currentLyricsCredits = _resolveVisibleCredits();
+    _refreshTrackInfo();
     if (_currentLyrics.isNotEmpty) {
       _notifyListeners();
     }
@@ -152,6 +292,7 @@ class LyricsHandler {
     _currentLyrics = [];
     _rawLyricsCredits = const LyricCredits();
     _currentLyricsCredits = const LyricCredits();
+    _resetTrackMetadata();
     _currentLyricLineIndex = -1;
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
@@ -206,6 +347,7 @@ class LyricsHandler {
     _currentLyrics = []; // 清空之前的歌词
     _rawLyricsCredits = const LyricCredits();
     _currentLyricsCredits = const LyricCredits();
+    _resetTrackMetadata();
     _currentLyricLineIndex = -1; // 重置歌词行索引
     _playingLyricLineIndices = const <int>{};
     _activeLyricLineIndices = const <int>{};
@@ -264,6 +406,7 @@ class LyricsHandler {
     _currentLyrics = [];
     _rawLyricsCredits = const LyricCredits();
     _currentLyricsCredits = const LyricCredits();
+    _resetTrackMetadata();
     _notifyListeners();
   }
 
@@ -299,7 +442,12 @@ class LyricsHandler {
       final bytes = await lyricFile.readAsBytes();
       final parsed = _parseExternalLyric(bytes, source);
       if (parsed != null && parsed.lines.isNotEmpty) {
-        _applyLoadedRawLyrics(parsed.lines, credits: parsed.credits);
+        _applyLoadedRawLyrics(
+          parsed.lines,
+          credits: parsed.credits,
+          formatKind: parsed.formatKind,
+          primaryLanguage: parsed.primaryLanguage,
+        );
       }
     } catch (e) {
       // 读取或解析失败时静默跳过，交给下一个来源
@@ -308,19 +456,19 @@ class LyricsHandler {
 
   // 解析外置歌词文件内容
   // 加密形态先做常数级的特征检测，命中才调用解密器，避免明文文件白跑一次解密
-  ({List<LyricLine> lines, LyricCredits credits})? _parseExternalLyric(
-    Uint8List bytes,
-    LyricSource source,
-  ) {
+  ({
+    List<LyricLine> lines,
+    LyricCredits credits,
+    LyricFormatKind formatKind,
+    String? primaryLanguage,
+  })?
+  _parseExternalLyric(Uint8List bytes, LyricSource source) {
     final text = _decodeUtf8(bytes);
 
     switch (source) {
       case LyricSource.externalLrc:
         if (text == null) return null;
-        return (
-          lines: _parseLrcContent(text.split(RegExp(r'\r?\n'))),
-          credits: const LyricCredits(),
-        );
+        return _parseLrcOrAwlrc(text.split(RegExp(r'\r?\n')));
 
       case LyricSource.externalKrc:
         // 明文 KRC 直接解析；加密 KRC（Base64 文本或带 krc1 魔数的二进制）才解密
@@ -359,16 +507,47 @@ class LyricsHandler {
     }
   }
 
-  // 解析结果转成界面使用的原始歌词行与创作者信息（尚未过滤元信息与插入间奏）
-  ({List<LyricLine> lines, LyricCredits credits}) _toLyricResult(
-    ParsedLyrics parsed,
-  ) {
-    if (parsed.lines.isEmpty) {
-      return (lines: <LyricLine>[], credits: const LyricCredits());
+  // 解析 LRC 文本：命中 [awlrc:] 时走结构化解析，否则按普通 LRC 解析
+  ({
+    List<LyricLine> lines,
+    LyricCredits credits,
+    LyricFormatKind formatKind,
+    String? primaryLanguage,
+  })
+  _parseLrcOrAwlrc(List<String> lines) {
+    final awlrcParsed = _awlrcParser.parse(lines);
+    if (awlrcParsed != null) {
+      return _toLyricResult(awlrcParsed);
     }
     return (
-      lines: LyricConverter.convert(parsed),
+      lines: _parsePlainLrcContent(lines),
+      credits: const LyricCredits(),
+      formatKind: LyricFormatKind.plainLrc,
+      primaryLanguage: null,
+    );
+  }
+
+  // 解析结果转成界面使用的原始歌词行与创作者信息（尚未过滤元信息与插入间奏）
+  ({
+    List<LyricLine> lines,
+    LyricCredits credits,
+    LyricFormatKind formatKind,
+    String? primaryLanguage,
+  })
+  _toLyricResult(ParsedLyrics parsed) {
+    if (parsed.lines.isEmpty) {
+      return (
+        lines: <LyricLine>[],
+        credits: const LyricCredits(),
+        formatKind: LyricFormatKind.none,
+        primaryLanguage: null,
+      );
+    }
+    return (
+      lines: LyricConverter.convert(parsed, includeAllLanguages: true),
       credits: LyricConverter.extractCredits(parsed),
+      formatKind: LyricFormatKind.structured,
+      primaryLanguage: parsed.tags['lang']?.trim(),
     );
   }
 
@@ -412,7 +591,15 @@ class LyricsHandler {
 
       if (metadata.lyrics != null && metadata.lyrics!.isNotEmpty) {
         final lines = metadata.lyrics!.split(RegExp(r'\r?\n'));
-        _applyLoadedRawLyrics(_parseLrcContent(lines));
+        final parsed = _parseLrcOrAwlrc(lines);
+        if (parsed.lines.isNotEmpty) {
+          _applyLoadedRawLyrics(
+            parsed.lines,
+            credits: parsed.credits,
+            formatKind: parsed.formatKind,
+            primaryLanguage: parsed.primaryLanguage,
+          );
+        }
         return;
       }
     } catch (e) {
@@ -527,14 +714,22 @@ class LyricsHandler {
 
         if (result != null && result.lines.isNotEmpty) {
           if (_getCurrentSong()?.filePath == song.filePath) {
-            final rawLines = LyricConverter.convert(result);
+            final rawLines = LyricConverter.convert(
+              result,
+              includeAllLanguages: true,
+            );
             if (rawLines.isNotEmpty) {
-              _rawLyrics = rawLines;
-              _rawLyricsCredits = LyricConverter.extractCredits(result);
               final processed = _processRawLyrics(rawLines);
               if (processed.isNotEmpty) {
+                _rawLyrics = rawLines;
+                _rawLyricsCredits = LyricConverter.extractCredits(result);
+                _rawFormatKind = LyricFormatKind.structured;
+                _rawPrimaryLanguage = result.tags['lang']?.trim();
+                _selectedTranslationLanguages = null;
+                _selectedPhoneticLanguages = null;
                 _currentLyrics = processed;
                 _currentLyricsCredits = _resolveVisibleCredits();
+                _refreshTrackInfo();
                 _notifyListeners();
                 return;
               }
@@ -551,18 +746,13 @@ class LyricsHandler {
       _currentLyrics = [];
       _rawLyricsCredits = const LyricCredits();
       _currentLyricsCredits = const LyricCredits();
+      _resetTrackMetadata();
       _notifyListeners();
     }
   }
 
-  // 解析歌词
-  List<LyricLine> _parseLrcContent(List<String> lines) {
-    // 检查是否有awlrc标签，如果有则优先使用awlrc解析的结果
-    final awlrcResult = _checkAndParseAwlrcFirst(lines);
-    if (awlrcResult != null) {
-      return awlrcResult;
-    }
-
+  // 解析普通 LRC 歌词（无法区分原文 / 翻译 / 注音）
+  List<LyricLine> _parsePlainLrcContent(List<String> lines) {
     final Map<Duration, List<String>> groupedLyrics = {};
     final Map<Duration, List<List<LyricToken>>> karaokeTokenMap = {};
     final Map<Duration, List<int>> karaokeTextIndexMap = {};
@@ -573,141 +763,6 @@ class LyricsHandler {
     );
 
     for (final line in lines) {
-      final matches = timeStampRegExp.allMatches(line);
-
-      // 跳过无时间戳的行
-      if (matches.isEmpty) {
-        continue;
-      }
-
-      // 只处理每行的第一个时间戳作为该行的起始时间
-      // 行内后续的时间戳会被 _parseKaraokeTokens 识别为逐字标记
-      final match = matches.first;
-
-      try {
-        final int minutes = int.parse(match.group(1)!);
-        final int seconds = int.parse(match.group(2)!);
-        // 处理可选的毫秒部分
-        final int milliseconds = match.group(3) != null
-            ? int.parse(match.group(3)!.padRight(3, '0'))
-            : 0;
-        final Duration timestamp = Duration(
-          minutes: minutes,
-          seconds: seconds,
-          milliseconds: milliseconds,
-        );
-
-        // 获取歌词内容
-        final String rawText = match.group(4)!.trim();
-
-        // 跳过双斜杠
-        if (rawText == '//' || rawText.replaceAll(RegExp(r'\s+'), '') == '//') {
-          continue;
-        }
-
-        // 检查是否为逐字歌词格式
-        if (_isKaraokeLyric(rawText)) {
-          final tokens = _parseKaraokeTokens(rawText, timestamp);
-          final displayText = _extractDisplayText(rawText);
-
-          if (displayText.isNotEmpty) {
-            // 记录本行将插入 texts 的下标，再执行插入
-            final int textIndex = groupedLyrics
-                .putIfAbsent(timestamp, () => [])
-                .length;
-            groupedLyrics[timestamp]!.add(displayText);
-
-            // 将当前行的tokens添加到列表中，而不是覆盖
-            // 这样可以支持多行共享同一时间戳的逐字歌词
-            if (tokens.isNotEmpty) {
-              karaokeTokenMap.putIfAbsent(timestamp, () => []).add(tokens);
-              // 同步记录该 token 组对应的 textIndex
-              karaokeTextIndexMap
-                  .putIfAbsent(timestamp, () => [])
-                  .add(textIndex);
-            }
-          } else if (tokens.isNotEmpty) {
-            // displayText 为空但 tokens 非空（极少数格式），仍需记录 tokens
-            // 该 token 组没有对应的 text 行，用 -1 占位：karaokeTextIndices
-            // 必须与 karaokeTokenMap 的下标一一对应，否则后面所有 token 组都会错位，去渲染别的行
-            karaokeTokenMap.putIfAbsent(timestamp, () => []).add(tokens);
-            karaokeTextIndexMap.putIfAbsent(timestamp, () => []).add(-1);
-          }
-        } else {
-          // 清除普通歌词里的时间标记（ <> [] () ）
-          // 这里是为了解析逐字歌词失败时不被时间标记所污染
-          final String cleanedText = rawText.replaceAll(
-            RegExp(
-              r'(<\d{2}:\d{2}\.\d{2,3}>|\[\d{2}:\d{2}\.\d{2,3}\]|\(\d{2}:\d{2}\.\d{2,3}\))',
-            ),
-            '',
-          );
-
-          if (cleanedText.isEmpty) {
-            groupedLyrics.putIfAbsent(timestamp, () => []);
-            continue;
-          }
-          groupedLyrics.putIfAbsent(timestamp, () => []).add(cleanedText);
-        }
-      } catch (e) {
-        _notificationService.error('无法解析当前歌词');
-      }
-    }
-
-    final List<LyricLine> parsedLyrics =
-        groupedLyrics.entries
-            .map(
-              (entry) => LyricLine(
-                timestamp: entry.key,
-                texts: entry.value,
-                tokens: karaokeTokenMap[entry.key],
-                karaokeTextIndices: karaokeTextIndexMap[entry.key],
-              ),
-            )
-            .toList()
-          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
-
-    return parsedLyrics;
-  }
-
-  List<LyricLine>? _checkAndParseAwlrcFirst(List<String> lines) {
-    for (final line in lines) {
-      if (line.startsWith('[awlrc:')) {
-        final RegExp awlrcRegExp = RegExp(r'\[awlrc:(.*?)\]');
-        final match = awlrcRegExp.firstMatch(line);
-        if (match != null) {
-          final content = match.group(1)!;
-          final parts = content.split(',');
-
-          for (final part in parts) {
-            if (part.startsWith('awlrc:')) {
-              // 包含awlrc.awlrc字段才进入LX的歌词解析逻辑
-              // 因为不包含的已经有普通的lrc 没必要再解析一次
-              return _parseAwlrcContent(lines);
-            }
-          }
-        }
-      }
-    }
-    // 返回null表示继续使用普通解析逻辑
-    return null;
-  }
-
-  // 解析包含awlrc标签的歌词内容
-  List<LyricLine> _parseAwlrcContent(List<String> lines) {
-    final Map<Duration, List<String>> groupedLyrics = {};
-    final Map<Duration, List<List<LyricToken>>> karaokeTokenMap = {};
-    // 记录每个卡拉OK tokens 条目对应的 texts 下标，与 karaokeTokenMap 对应
-    final Map<Duration, List<int>> karaokeTextIndexMap = {};
-
-    final List<String> processedLines = _preprocessLrcLines(lines);
-
-    // 兼容不带毫秒的时间戳格式（到底是谁在用这种）
-    final RegExp timeStampRegExp = RegExp(
-      r'\[(\d{1,2}):(\d{2})[.:](\d{1,3})\](.*)',
-    );
-
-    for (final line in processedLines) {
       final matches = timeStampRegExp.allMatches(line);
 
       // 跳过无时间戳的行
@@ -915,179 +970,6 @@ class LyricsHandler {
     }
 
     return result;
-  }
-
-  // 预处理LRC行，处理awlrc标签
-  List<String> _preprocessLrcLines(List<String> lines) {
-    final List<String> result = [];
-    final List<String> awlrcLines = [];
-
-    for (final line in lines) {
-      if (line.startsWith('[awlrc:')) {
-        awlrcLines.addAll(_parseAwlrcTag(line));
-      } else {
-        // 普通行直接跳过（因为awlrc优先级最高，会替换其他歌词）
-        continue;
-      }
-    }
-
-    // 将awlrc解析后的内容添加到结果中
-    result.addAll(awlrcLines);
-
-    return result;
-  }
-
-  // 解析awlrc标签
-  List<String> _parseAwlrcTag(String tagLine) {
-    final List<String> result = [];
-
-    // 匹配awlrc标签格式
-    final RegExp awlrcRegExp = RegExp(r'\[awlrc:(.*?)\]');
-    final match = awlrcRegExp.firstMatch(tagLine);
-
-    if (match != null) {
-      final content = match.group(1)!;
-      final parts = content.split(',');
-
-      final Map<String, String> partsMap = {};
-      for (final part in parts) {
-        final colonIndex = part.indexOf(':');
-        if (colonIndex > 0) {
-          final key = part.substring(0, colonIndex);
-          final value = part.substring(colonIndex + 1);
-          partsMap[key] = value;
-        }
-      }
-
-      // 处理LX的逐字歌词(awlrc.awlrc)
-      if (partsMap.containsKey('awlrc')) {
-        final awlrcContent = partsMap['awlrc']!;
-        try {
-          final decodedContent = utf8.decode(base64Decode(awlrcContent));
-          result.addAll(_convertLxLyricsToStandardFormat(decodedContent));
-        } catch (e) {
-          //
-        }
-      }
-
-      // 处理翻译歌词(awlrc.tlrc)
-      if (partsMap.containsKey('tlrc')) {
-        final tlrcContent = partsMap['tlrc']!;
-        try {
-          final decodedContent = utf8.decode(base64Decode(tlrcContent));
-          result.addAll(decodedContent.split('\n'));
-        } catch (e) {
-          //
-        }
-      }
-
-      // 处理罗马音歌词(awlrc.rlrc)
-      if (partsMap.containsKey('rlrc')) {
-        final rlrcContent = partsMap['rlrc']!;
-        try {
-          final decodedContent = utf8.decode(base64Decode(rlrcContent));
-          result.addAll(decodedContent.split('\n'));
-        } catch (e) {
-          //
-        }
-      }
-    }
-
-    // 不需要普通歌词(awlrc.lrc) 因为LX的逐字歌词(awlrc.awlrc)已经包含了
-    // 对于没有LX的逐字歌词(awlrc.awlrc)的情况 仍然不需要普通歌词(awlrc.lrc)
-    // 因为普通lrc已经包含了歌词
-
-    return result;
-  }
-
-  // 将LX格式的歌词转换为标准格式
-  List<String> _convertLxLyricsToStandardFormat(String lxLyrics) {
-    final List<String> result = [];
-    final lines = lxLyrics.split('\n');
-
-    for (final line in lines) {
-      // 格式：[分钟:秒.毫秒]<开始时间（基于该句）,持续时间>歌词文字
-      // 例如：[00:10.124]<0,248>嫌<248,313>菜<561,288>煮<849,296>了
-      final RegExp lxLyricsRegExp = RegExp(
-        r'\[(\d{2}):(\d{2})\.(\d{1,3})\](.*)',
-      );
-      final match = lxLyricsRegExp.firstMatch(line);
-
-      if (match != null) {
-        final minutes = int.parse(match.group(1)!);
-        final seconds = int.parse(match.group(2)!);
-        // 处理不足3位的毫秒数，例如 40->400
-        final millisecondsStr = match.group(3)!.padRight(3, '0');
-        final milliseconds = int.parse(millisecondsStr);
-        final content = match.group(4)!;
-
-        final baseTimestamp = Duration(
-          minutes: minutes,
-          seconds: seconds,
-          milliseconds: milliseconds,
-        );
-
-        // 解析歌词内容部分，格式为<开始时间,持续时间>文字
-        final RegExp timeTagRegExp = RegExp(r'<(\d+),(\d+)>');
-        final timeMatches = timeTagRegExp.allMatches(content).toList();
-
-        if (timeMatches.isNotEmpty) {
-          final StringBuffer convertedLine = StringBuffer(
-            '[${_formatTime(baseTimestamp)}]',
-          );
-          // 记录上一个片段的绝对结束时间，初始值为该句起始点
-          Duration lastAbsoluteEnd = baseTimestamp;
-
-          for (int i = 0; i < timeMatches.length; i++) {
-            final timeMatch = timeMatches[i];
-            final relativeStart = int.parse(timeMatch.group(1)!);
-            final durationMs = int.parse(timeMatch.group(2)!);
-
-            final absoluteStart =
-                baseTimestamp + Duration(milliseconds: relativeStart);
-            final absoluteEnd =
-                absoluteStart + Duration(milliseconds: durationMs);
-
-            if (absoluteStart > lastAbsoluteEnd) {
-              // 如果当前字开始时间晚于上个字结束时间，说明中间有空白
-              // _parseKaraokeTokens 会正确处理该情况
-              convertedLine.write('<${_formatTime(lastAbsoluteEnd)}>');
-            }
-
-            final textStart = timeMatch.end;
-            final textEnd = (i + 1 < timeMatches.length)
-                ? timeMatches[i + 1].start
-                : content.length;
-            final String text = content.substring(textStart, textEnd);
-
-            convertedLine.write('<${_formatTime(absoluteStart)}>$text');
-
-            lastAbsoluteEnd = absoluteEnd;
-
-            if (i == timeMatches.length - 1) {
-              convertedLine.write('<${_formatTime(absoluteEnd)}>');
-            }
-          }
-          result.add(convertedLine.toString());
-        } else {
-          result.add(line);
-        }
-      } else {
-        result.add(line);
-      }
-    }
-
-    return result;
-  }
-
-  // 格式化时间为[mm:ss.mmm]格式
-  String _formatTime(Duration duration) {
-    final int totalSeconds = duration.inSeconds;
-    final int minutes = totalSeconds ~/ 60;
-    final int seconds = totalSeconds % 60;
-    final int milliseconds = duration.inMilliseconds % 1000;
-
-    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}.${milliseconds.toString().padLeft(3, '0')}';
   }
 
   // 检测是否为逐字歌词格式

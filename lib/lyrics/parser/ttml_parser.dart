@@ -758,11 +758,17 @@ class TtmlParser {
             node,
             allowBg: true,
             allowSubRoles: false,
-            allowTimedWords: false,
+            allowTimedWords: !isTranslation && allowTimedWords,
           );
           final subText = subBlock.plainText.trim();
           if (subText.isNotEmpty) {
-            final subLine = ParsedSubLine(language: lang, text: subText);
+            final hasTimedWords = !isTranslation && subBlock.words.isNotEmpty;
+            final subLine = ParsedSubLine(
+              language: lang,
+              text: subText,
+              words: hasTimedWords ? subBlock.words : const [],
+              isWordTimed: hasTimedWords,
+            );
             if (isTranslation) {
               _addUniqueSubLine(translations, subLine);
             } else {
@@ -773,7 +779,13 @@ class TtmlParser {
           for (final subBg in subBlock.backgroundBlocks) {
             final subBgText = subBg.plainText.trim();
             if (subBgText.isEmpty) continue;
-            final bgSubLine = ParsedSubLine(language: lang, text: subBgText);
+            final hasBgTimedWords = !isTranslation && subBg.words.isNotEmpty;
+            final bgSubLine = ParsedSubLine(
+              language: lang,
+              text: subBgText,
+              words: hasBgTimedWords ? subBg.words : const [],
+              isWordTimed: hasBgTimedWords,
+            );
             if (isTranslation) {
               _addUniqueSubLine(bgTranslations, bgSubLine);
             } else {
@@ -1210,16 +1222,33 @@ class TtmlParser {
   ) {
     final normalizedText = candidate.text.trim();
     if (normalizedText.isEmpty) return;
-    final normalizedLang = candidate.language?.toLowerCase();
+    final normalizedLang = candidate.language?.trim().toLowerCase();
+    final hasCandidateLang =
+        normalizedLang != null && normalizedLang.isNotEmpty;
 
     for (var i = 0; i < target.length; i++) {
       final existing = target[i];
-      if (existing.language?.toLowerCase() == normalizedLang &&
-          existing.text.trim() == normalizedText) {
-        // 如果后来的同内容条目带逐字时间而已有条目不带，则升级替换
-        if (candidate.hasWordTimestamps && !existing.hasWordTimestamps) {
-          target[i] = candidate;
-        }
+      if (existing.text.trim() != normalizedText) continue;
+
+      final existingLang = existing.language?.trim().toLowerCase();
+      final hasExistingLang = existingLang != null && existingLang.isNotEmpty;
+
+      // 相同语言，或其中一条省略 xml:lang（规范允许行内省略，侧车带标签）视为同一条目合并
+      if (existingLang == normalizedLang ||
+          hasExistingLang != hasCandidateLang) {
+        final mergedLang = hasExistingLang
+            ? existing.language
+            : candidate.language;
+        final useCandidateTiming =
+            candidate.hasWordTimestamps && !existing.hasWordTimestamps;
+        target[i] = ParsedSubLine(
+          language: mergedLang,
+          text: useCandidateTiming ? candidate.text : existing.text,
+          words: useCandidateTiming ? candidate.words : existing.words,
+          isWordTimed: useCandidateTiming
+              ? candidate.isWordTimed
+              : existing.isWordTimed,
+        );
         return;
       }
     }

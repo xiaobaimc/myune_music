@@ -1,6 +1,5 @@
-import 'dart:ui' show PlatformDispatcher;
-
 import '../../page/playlist/playlist_models.dart';
+import '../lyric_display_models.dart';
 import 'parsed_models.dart';
 
 class LyricConverter {
@@ -37,10 +36,12 @@ class LyricConverter {
   static List<LyricLine> convert(
     ParsedLyrics parsed, {
     List<String>? preferredLanguages,
+    bool includeAllLanguages = false,
   }) {
     final lines = <LyricLine>[];
     final effectivePreferredLanguages =
-        preferredLanguages ?? _defaultPreferredLanguages();
+        preferredLanguages ?? kDefaultPreferredTranslationLanguages;
+    final primarySongLanguage = parsed.tags['lang']?.trim();
 
     // 预处理有效的翻译行列表（过滤 '//' 及空文本）
     final validTranslations = <ParsedLine>[];
@@ -65,37 +66,52 @@ class LyricConverter {
     for (var i = 0; i < parsed.lines.length; i++) {
       final parsedLine = parsed.lines[i];
       final texts = <String>[];
+      final textRoles = <LyricTextRole>[];
+      final textLanguages = <String?>[];
       final tokensList = <List<LyricToken>>[];
       final karaokeTextIndices = <int>[];
 
-      // 原文纯文本
+      // 1. 原文文本
       final origText = parsedLine.text.trim();
       if (origText.isNotEmpty) {
         if (parsedLine.hasWordTimestamps) {
-          // 有逐字时间戳：加入 tokens，记录在 texts 中的下标
           final tokens = _buildTokensWithPauses(parsedLine.words);
           if (tokens.isNotEmpty) {
-            karaokeTextIndices.add(texts.length); // 记录原文将在 texts 中的位置
+            karaokeTextIndices.add(texts.length);
             texts.add(origText);
+            textRoles.add(LyricTextRole.original);
+            textLanguages.add(primarySongLanguage);
             tokensList.add(tokens);
           } else {
             texts.add(origText);
+            textRoles.add(LyricTextRole.original);
+            textLanguages.add(primarySongLanguage);
           }
         } else {
           texts.add(origText);
+          textRoles.add(LyricTextRole.original);
+          textLanguages.add(primarySongLanguage);
         }
       }
 
-      // 翻译文本：优先使用直接绑定到该行的翻译（如 TTML），否则按时间戳匹配
-      String? matchedTransText;
-      final inlineTranslation = _selectPreferredSubLine(
+      // 2. 翻译文本：优先使用直接绑定到该行的翻译（如 TTML），否则按时间戳匹配
+      final inlineTranslations = _selectTranslationSubLines(
         parsedLine.translations,
         effectivePreferredLanguages,
+        includeAll: includeAllLanguages,
       );
-      if (inlineTranslation != null) {
-        matchedTransText = inlineTranslation.text.trim();
+      if (inlineTranslations.isNotEmpty) {
+        for (final trans in inlineTranslations) {
+          final transText = trans.text.trim();
+          if (transText.isEmpty) continue;
+          // 翻译行不加入 tokensList，也不加入 karaokeTextIndices
+          texts.add(transText);
+          textRoles.add(LyricTextRole.translation);
+          textLanguages.add(trans.language?.trim());
+        }
       } else {
-        // 1. 如果 translationLines 与 lines 行数相同且同索引时间戳误差 <= 20ms（同源结构对齐，如酷狗 KRC）
+        String? matchedTransText;
+        // 2.1 如果 translationLines 与 lines 行数相同且同索引时间戳误差 <= 20ms（同源结构对齐，如酷狗 KRC）
         if (parsed.translationLines.length == parsed.lines.length &&
             i < parsed.translationLines.length) {
           final candidate = parsed.translationLines[i];
@@ -105,7 +121,7 @@ class LyricConverter {
           }
         }
 
-        // 2. 否则在有效翻译列表中寻找时间戳误差 <= 20ms 的最近行（网易云、QQ音乐等独立 LRC）
+        // 2.2 否则在有效翻译列表中寻找时间戳误差 <= 20ms 的最近行（网易云、QQ音乐、AWLRC 等独立 LRC）
         if (matchedTransText == null && validTranslations.isNotEmpty) {
           var bestIdx = -1;
           var minDiff = 21;
@@ -125,31 +141,30 @@ class LyricConverter {
             matchedTransText = validTranslations[bestIdx].text.trim();
           }
         }
+
+        if (matchedTransText != null && matchedTransText.isNotEmpty) {
+          texts.add(matchedTransText);
+          textRoles.add(LyricTextRole.translation);
+          textLanguages.add(null);
+        }
       }
 
-      if (matchedTransText != null && matchedTransText.isNotEmpty) {
-        // 翻译行不加入 tokensList，也不加入 karaokeTextIndices
-        texts.add(matchedTransText);
-      }
-
-      // 3. 罗马音（排在翻译之后）：优先使用直接绑定到该行的音译（如 TTML）
-      final inlineRomaji = _selectPreferredSubLine(
+      // 3. 注音 / 罗马音（排在翻译之后）：优先使用直接绑定到该行的音译（如 TTML）
+      final inlinePhonetics = _selectPhoneticSubLines(
         parsedLine.romanizations,
-        effectivePreferredLanguages,
+        primarySongLanguage: primarySongLanguage,
+        includeAll: includeAllLanguages,
       );
-      if (inlineRomaji != null) {
-        final romajiText = inlineRomaji.text.trim();
-        if (inlineRomaji.hasWordTimestamps) {
-          final romaTokens = _buildTokensWithPauses(inlineRomaji.words);
-          if (romaTokens.isNotEmpty && romajiText.isNotEmpty) {
-            karaokeTextIndices.add(texts.length);
-            texts.add(romajiText);
-            tokensList.add(romaTokens);
-          } else if (romajiText.isNotEmpty) {
-            texts.add(romajiText);
-          }
-        } else if (romajiText.isNotEmpty) {
-          texts.add(romajiText);
+      if (inlinePhonetics.isNotEmpty) {
+        for (final romaji in inlinePhonetics) {
+          _appendPhoneticSubLine(
+            romaji,
+            texts: texts,
+            textRoles: textRoles,
+            textLanguages: textLanguages,
+            tokensList: tokensList,
+            karaokeTextIndices: karaokeTextIndices,
+          );
         }
       } else if (validRomaji.isNotEmpty) {
         // 与原文行的对应关系按时间戳就近匹配（不用下标，避免行数不一致时错行）
@@ -173,21 +188,33 @@ class LyricConverter {
           if (romajiLine.hasWordTimestamps) {
             final romaTokens = _buildTokensWithPauses(romajiLine.words);
             if (romaTokens.isNotEmpty && romajiText.isNotEmpty) {
-              karaokeTextIndices.add(texts.length); // 记录罗马音将在 texts 中的位置
+              karaokeTextIndices.add(texts.length);
               texts.add(romajiText);
+              textRoles.add(LyricTextRole.phonetic);
+              textLanguages.add(null);
               tokensList.add(romaTokens);
+            } else if (romajiText.isNotEmpty) {
+              texts.add(romajiText);
+              textRoles.add(LyricTextRole.phonetic);
+              textLanguages.add(null);
             }
           } else if (romajiText.isNotEmpty) {
-            // 行级罗马音：普通文本行
             texts.add(romajiText);
+            textRoles.add(LyricTextRole.phonetic);
+            textLanguages.add(null);
           }
         }
       }
 
-      // 转换挂载的背景人声子行
+      // 4. 转换挂载的背景人声子行
       final backgroundVocals = <LyricLine>[];
       for (final bg in parsedLine.backgroundVocals) {
-        final bgLine = _convertBackgroundLine(bg, effectivePreferredLanguages);
+        final bgLine = _convertBackgroundLine(
+          bg,
+          effectivePreferredLanguages,
+          primarySongLanguage: primarySongLanguage,
+          includeAllLanguages: includeAllLanguages,
+        );
         if (bgLine != null) {
           backgroundVocals.add(bgLine);
         }
@@ -204,6 +231,8 @@ class LyricConverter {
               ? Duration(milliseconds: parsedLine.endMs)
               : null,
           texts: texts,
+          textRoles: textRoles,
+          textLanguages: textLanguages,
           tokens: tokensList.isNotEmpty ? tokensList : null,
           karaokeTextIndices: karaokeTextIndices.isNotEmpty
               ? karaokeTextIndices
@@ -217,11 +246,44 @@ class LyricConverter {
     return lines;
   }
 
+  static void _appendPhoneticSubLine(
+    ParsedSubLine romaji, {
+    required List<String> texts,
+    required List<LyricTextRole> textRoles,
+    required List<String?> textLanguages,
+    required List<List<LyricToken>> tokensList,
+    required List<int> karaokeTextIndices,
+  }) {
+    final romajiText = romaji.text.trim();
+    if (romajiText.isEmpty) return;
+
+    final lang = romaji.language?.trim();
+    if (romaji.hasWordTimestamps) {
+      final romaTokens = _buildTokensWithPauses(romaji.words);
+      if (romaTokens.isNotEmpty) {
+        karaokeTextIndices.add(texts.length);
+        texts.add(romajiText);
+        textRoles.add(LyricTextRole.phonetic);
+        textLanguages.add(lang);
+        tokensList.add(romaTokens);
+        return;
+      }
+    }
+
+    texts.add(romajiText);
+    textRoles.add(LyricTextRole.phonetic);
+    textLanguages.add(lang);
+  }
+
   static LyricLine? _convertBackgroundLine(
     ParsedLine bg,
-    List<String> preferredLanguages,
-  ) {
+    List<String> preferredLanguages, {
+    String? primarySongLanguage,
+    required bool includeAllLanguages,
+  }) {
     final texts = <String>[];
+    final textRoles = <LyricTextRole>[];
+    final textLanguages = <String?>[];
     final tokensList = <List<LyricToken>>[];
     final karaokeTextIndices = <int>[];
 
@@ -232,38 +294,48 @@ class LyricConverter {
         if (tokens.isNotEmpty) {
           karaokeTextIndices.add(texts.length);
           texts.add(bgText);
+          textRoles.add(LyricTextRole.original);
+          textLanguages.add(primarySongLanguage);
           tokensList.add(tokens);
         } else {
           texts.add(bgText);
+          textRoles.add(LyricTextRole.original);
+          textLanguages.add(primarySongLanguage);
         }
       } else {
         texts.add(bgText);
+        textRoles.add(LyricTextRole.original);
+        textLanguages.add(primarySongLanguage);
       }
     }
 
-    final trans = _selectPreferredSubLine(bg.translations, preferredLanguages);
-    if (trans != null && trans.text.trim().isNotEmpty) {
-      texts.add(trans.text.trim());
-    }
-
-    final romaji = _selectPreferredSubLine(
-      bg.romanizations,
+    final translations = _selectTranslationSubLines(
+      bg.translations,
       preferredLanguages,
+      includeAll: includeAllLanguages,
     );
-    if (romaji != null && romaji.text.trim().isNotEmpty) {
-      final romajiText = romaji.text.trim();
-      if (romaji.hasWordTimestamps) {
-        final romaTokens = _buildTokensWithPauses(romaji.words);
-        if (romaTokens.isNotEmpty) {
-          karaokeTextIndices.add(texts.length);
-          texts.add(romajiText);
-          tokensList.add(romaTokens);
-        } else {
-          texts.add(romajiText);
-        }
-      } else {
-        texts.add(romajiText);
-      }
+    for (final trans in translations) {
+      final transText = trans.text.trim();
+      if (transText.isEmpty) continue;
+      texts.add(transText);
+      textRoles.add(LyricTextRole.translation);
+      textLanguages.add(trans.language?.trim());
+    }
+
+    final phonetics = _selectPhoneticSubLines(
+      bg.romanizations,
+      primarySongLanguage: primarySongLanguage,
+      includeAll: includeAllLanguages,
+    );
+    for (final romaji in phonetics) {
+      _appendPhoneticSubLine(
+        romaji,
+        texts: texts,
+        textRoles: textRoles,
+        textLanguages: textLanguages,
+        tokensList: tokensList,
+        karaokeTextIndices: karaokeTextIndices,
+      );
     }
 
     if (texts.isEmpty && tokensList.isEmpty) return null;
@@ -272,6 +344,8 @@ class LyricConverter {
       timestamp: Duration(milliseconds: bg.startMs),
       endTime: bg.endMs > bg.startMs ? Duration(milliseconds: bg.endMs) : null,
       texts: texts,
+      textRoles: textRoles,
+      textLanguages: textLanguages,
       tokens: tokensList.isNotEmpty ? tokensList : null,
       karaokeTextIndices: karaokeTextIndices.isNotEmpty
           ? karaokeTextIndices
@@ -287,103 +361,79 @@ class LyricConverter {
         t.replaceAll(RegExp(r'\s+'), '') != '//';
   }
 
-  static List<String> _defaultPreferredLanguages() {
-    try {
-      final locale = PlatformDispatcher.instance.locale;
-      final tags = <String>[];
-      final full = locale.toLanguageTag();
-      if (full.isNotEmpty) tags.add(full);
-      final lang = locale.languageCode;
-      final script = locale.scriptCode;
-      final country = locale.countryCode;
-      if (lang.isNotEmpty) {
-        if (script != null && script.isNotEmpty) {
-          tags.add('$lang-$script');
+  // 按语言偏好挑选或排序翻译子行；优选条目排在最前
+  static List<ParsedSubLine> _selectTranslationSubLines(
+    List<ParsedSubLine> candidates,
+    List<String> preferredLanguages, {
+    required bool includeAll,
+  }) {
+    final valid = candidates.where((c) => _isValidSubText(c.text)).toList();
+    if (valid.isEmpty) return const [];
+    if (valid.length == 1) return valid;
+
+    int bestIdx = 0;
+    int bestScore = -1;
+    if (preferredLanguages.isNotEmpty) {
+      for (var i = 0; i < valid.length; i++) {
+        final lang = valid[i].language?.trim();
+        if (lang == null || lang.isEmpty) continue;
+        final score = scoreTranslationLanguageMatch(lang, preferredLanguages);
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
         }
-        if (country != null && country.isNotEmpty) {
-          tags.add('$lang-$country');
-        }
-        if (lang.toLowerCase() == 'zh') {
-          final isTraditional =
-              script?.toLowerCase() == 'hant' ||
-              country?.toUpperCase() == 'TW' ||
-              country?.toUpperCase() == 'HK' ||
-              country?.toUpperCase() == 'MO';
-          tags.add(isTraditional ? 'zh-Hant' : 'zh-Hans');
-        }
-        tags.add(lang);
       }
-      return tags;
-    } catch (_) {
-      return const ['zh-Hans', 'zh-CN', 'zh'];
     }
+
+    if (!includeAll) {
+      return [valid[bestIdx]];
+    }
+
+    final ordered = <ParsedSubLine>[valid[bestIdx]];
+    for (var i = 0; i < valid.length; i++) {
+      if (i != bestIdx) {
+        ordered.add(valid[i]);
+      }
+    }
+    return ordered;
   }
 
-  /// 按 BCP-47 语言标签偏好择优选取一条有效的翻译或音译；未命中时退回第一条有效项。
-  static ParsedSubLine? _selectPreferredSubLine(
-    List<ParsedSubLine> candidates,
-    List<String> preferredLanguages,
-  ) {
+  // 按歌曲主语种挑选或排序注音/罗马音子行；优选条目排在最前
+  static List<ParsedSubLine> _selectPhoneticSubLines(
+    List<ParsedSubLine> candidates, {
+    String? primarySongLanguage,
+    required bool includeAll,
+  }) {
     final valid = candidates.where((c) => _isValidSubText(c.text)).toList();
-    if (valid.isEmpty) return null;
-    if (valid.length == 1 || preferredLanguages.isEmpty) return valid.first;
+    if (valid.isEmpty) return const [];
+    if (valid.length == 1) return valid;
 
+    int bestIdx = 0;
     int bestScore = -1;
-    ParsedSubLine best = valid.first;
-
-    for (final candidate in valid) {
-      final lang = candidate.language?.trim();
+    for (var i = 0; i < valid.length; i++) {
+      final lang = valid[i].language?.trim();
       if (lang == null || lang.isEmpty) continue;
-      final score = _scoreLanguageMatch(lang, preferredLanguages);
+      final score = scorePhoneticLanguageMatch(
+        lang,
+        primarySongLanguage: primarySongLanguage,
+      );
       if (score > bestScore) {
         bestScore = score;
-        best = candidate;
-      }
-    }
-    return best;
-  }
-
-  static int _scoreLanguageMatch(
-    String candidateTag,
-    List<String> preferredTags,
-  ) {
-    final candNorm = _normalizeLangTag(candidateTag);
-    final candParts = candNorm.split('-');
-    final candLang = candParts.first;
-
-    int bestScore = 0;
-    for (var i = 0; i < preferredTags.length; i++) {
-      final prefNorm = _normalizeLangTag(preferredTags[i]);
-      if (prefNorm.isEmpty) continue;
-      final priorityBonus = (preferredTags.length - i) * 2;
-
-      if (candNorm == prefNorm) {
-        final score = 1000 + priorityBonus;
-        if (score > bestScore) bestScore = score;
-        continue;
-      }
-
-      // 前缀匹配（如 zh-hans-cn 匹配 zh-hans，zh-cn 匹配 zh）
-      if (candNorm.startsWith('$prefNorm-') ||
-          prefNorm.startsWith('$candNorm-')) {
-        final score = 500 + priorityBonus;
-        if (score > bestScore) bestScore = score;
-        continue;
-      }
-
-      // 主语言一致（如 zh-tw 与 zh-cn），简繁倾向次之
-      final prefParts = prefNorm.split('-');
-      if (candLang == prefParts.first) {
-        final score = 200 + priorityBonus;
-        if (score > bestScore) bestScore = score;
+        bestIdx = i;
       }
     }
 
-    return bestScore;
-  }
+    if (!includeAll) {
+      return [valid[bestIdx]];
+    }
 
-  static String _normalizeLangTag(String tag) {
-    return tag.trim().toLowerCase().replaceAll('_', '-');
+    final ordered = <ParsedSubLine>[valid[bestIdx]];
+    for (var i = 0; i < valid.length; i++) {
+      if (i != bestIdx) {
+        ordered.add(valid[i]);
+      }
+    }
+    return ordered;
   }
 
   static List<LyricToken> _buildTokensWithPauses(List<ParsedWord> words) {

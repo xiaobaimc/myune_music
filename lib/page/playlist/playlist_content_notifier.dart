@@ -30,6 +30,7 @@ import '../../services/search_service.dart';
 import '../../services/search_index_store.dart';
 import '../../services/notification_service.dart';
 import '../../utils/search_debouncer.dart';
+import '../../lyrics/lyric_display_models.dart';
 import '../../lyrics/lyrics_handler.dart';
 import '../song_list/library_group_sort.dart';
 
@@ -261,6 +262,24 @@ class PlaylistContentNotifier extends ChangeNotifier {
   late final LyricsHandler _lyricsHandler;
   List<LyricLine> get currentLyrics => _lyricsHandler.currentLyrics;
   LyricCredits get currentLyricsCredits => _lyricsHandler.currentLyricsCredits;
+  LyricTrackInfo get lyricTrackInfo => _lyricsHandler.lyricTrackInfo;
+  bool get isTranslationLanguageAuto =>
+      _lyricsHandler.isTranslationLanguageAuto;
+  bool get isPhoneticLanguageAuto => _lyricsHandler.isPhoneticLanguageAuto;
+  Set<String> get effectiveTranslationLanguages =>
+      _lyricsHandler.effectiveTranslationLanguages;
+  Set<String> get effectivePhoneticLanguages =>
+      _lyricsHandler.effectivePhoneticLanguages;
+
+  void toggleTranslationLanguage(String langKey) =>
+      _lyricsHandler.toggleTranslationLanguage(langKey);
+  void resetTranslationLanguagesToAuto() =>
+      _lyricsHandler.resetTranslationLanguagesToAuto();
+  void togglePhoneticLanguage(String langKey) =>
+      _lyricsHandler.togglePhoneticLanguage(langKey);
+  void resetPhoneticLanguagesToAuto() =>
+      _lyricsHandler.resetPhoneticLanguagesToAuto();
+
   int get currentLyricLineIndex => _lyricsHandler.currentLyricLineIndex;
   Set<int> get activeLyricLineIndices => _lyricsHandler.activeLyricLineIndices;
   Stream<int> get lyricLineIndexStream => _lyricsHandler.lyricLineIndexStream;

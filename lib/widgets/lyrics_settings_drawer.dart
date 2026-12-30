@@ -1,10 +1,256 @@
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+
+import '../lyrics/lyric_display_models.dart';
+import '../page/playlist/playlist_content_notifier.dart';
 import '../page/setting/settings_provider.dart';
-import "../page/setting/tabs/info_icon.dart";
+import '../page/setting/tabs/info_icon.dart';
+
+class _LyricDrawerTrackState {
+  final LyricTrackInfo trackInfo;
+  final bool isTranslationLanguageAuto;
+  final bool isPhoneticLanguageAuto;
+  final Set<String> selectedTranslationLanguages;
+  final Set<String> selectedPhoneticLanguages;
+
+  const _LyricDrawerTrackState({
+    required this.trackInfo,
+    required this.isTranslationLanguageAuto,
+    required this.isPhoneticLanguageAuto,
+    required this.selectedTranslationLanguages,
+    required this.selectedPhoneticLanguages,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _LyricDrawerTrackState &&
+        other.trackInfo == trackInfo &&
+        other.isTranslationLanguageAuto == isTranslationLanguageAuto &&
+        other.isPhoneticLanguageAuto == isPhoneticLanguageAuto &&
+        setEquals(
+          other.selectedTranslationLanguages,
+          selectedTranslationLanguages,
+        ) &&
+        setEquals(other.selectedPhoneticLanguages, selectedPhoneticLanguages);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    trackInfo,
+    isTranslationLanguageAuto,
+    isPhoneticLanguageAuto,
+    Object.hashAllUnordered(selectedTranslationLanguages),
+    Object.hashAllUnordered(selectedPhoneticLanguages),
+  );
+}
+
+/// 歌词轨道显示控制区块（普通 LRC 保留同时间戳行数，结构化歌词提供原文/翻译/注音及 TTML 多语言多选）
+class LyricDisplayModeSection extends StatelessWidget {
+  final LyricTrackInfo trackInfo;
+  final bool isTranslationLanguageAuto;
+  final bool isPhoneticLanguageAuto;
+  final Set<String> selectedTranslationLanguages;
+  final Set<String> selectedPhoneticLanguages;
+  final ValueChanged<String> onToggleTranslationLanguage;
+  final VoidCallback onResetTranslationLanguages;
+  final ValueChanged<String> onTogglePhoneticLanguage;
+  final VoidCallback onResetPhoneticLanguages;
+
+  const LyricDisplayModeSection({
+    super.key,
+    required this.trackInfo,
+    required this.isTranslationLanguageAuto,
+    required this.isPhoneticLanguageAuto,
+    required this.selectedTranslationLanguages,
+    required this.selectedPhoneticLanguages,
+    required this.onToggleTranslationLanguage,
+    required this.onResetTranslationLanguages,
+    required this.onTogglePhoneticLanguage,
+    required this.onResetPhoneticLanguages,
+  });
+
+  Widget _buildLanguageSelector({
+    required BuildContext context,
+    required String title,
+    required List<LyricLanguageOption> options,
+    required Set<String> selectedKeys,
+    required bool isAuto,
+    required ValueChanged<String> onToggle,
+    required VoidCallback onResetAuto,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              title,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (!isAuto)
+              TextButton(
+                onPressed: onResetAuto,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
+                child: const Text('自动'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final option in options)
+              FilterChip(
+                label: Text(option.label),
+                selected: selectedKeys.contains(option.key),
+                onSelected: (_) => onToggle(option.key),
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = context.watch<SettingsProvider>();
+
+    if (trackInfo.isPlainLrc) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('同时间戳歌词行数', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 10),
+          SegmentedButton<int>(
+            segments: List.generate(5, (index) {
+              final value = index + 1;
+              return ButtonSegment(value: value, label: Text('$value'));
+            }),
+            selected: {settings.maxLinesPerLyric},
+            onSelectionChanged: (newSelection) {
+              final value = newSelection.first;
+              context.read<SettingsProvider>().setMaxLinesPerLyric(value);
+            },
+            showSelectedIcon: false,
+          ),
+        ],
+      );
+    }
+
+    final enabledRoles = settings.enabledLyricRoles;
+    final missingRoles = trackInfo.isStructured
+        ? <LyricTextRole>[
+            for (final role in LyricTextRole.values)
+              if (enabledRoles.contains(role) && !trackInfo.hasRole(role)) role,
+          ]
+        : const <LyricTextRole>[];
+    final hasAnyMatchedRole =
+        !trackInfo.isStructured || enabledRoles.any(trackInfo.hasRole);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('歌词显示内容', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(width: 4),
+            const InfoIcon('控制显示的歌词轨道，可自由组合\n至少需要保留一项；若当前歌词不含所选轨道，则显示原文'),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<LyricTextRole>(
+            multiSelectionEnabled: true,
+            emptySelectionAllowed: false,
+            showSelectedIcon: true,
+            style: ButtonStyle(
+              padding: WidgetStateProperty.all(
+                const EdgeInsets.symmetric(horizontal: 6),
+              ),
+            ),
+            segments: const [
+              ButtonSegment(
+                value: LyricTextRole.original,
+                label: Text('原文', maxLines: 1, softWrap: false),
+              ),
+              ButtonSegment(
+                value: LyricTextRole.translation,
+                label: Text('翻译', maxLines: 1, softWrap: false),
+              ),
+              ButtonSegment(
+                value: LyricTextRole.phonetic,
+                label: Text('注音', maxLines: 1, softWrap: false),
+              ),
+            ],
+            selected: enabledRoles,
+            onSelectionChanged: (Set<LyricTextRole> newSelection) {
+              if (newSelection.isNotEmpty) {
+                context.read<SettingsProvider>().setEnabledLyricRoles(
+                  newSelection,
+                );
+              }
+            },
+          ),
+        ),
+        if (missingRoles.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            hasAnyMatchedRole
+                ? '当前播放歌词不含：${missingRoles.map((r) => r.label).join('、')}'
+                : '当前歌词不含所选轨道，已显示原文',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+        if (trackInfo.hasMultipleTranslationLanguages &&
+            enabledRoles.contains(LyricTextRole.translation))
+          _buildLanguageSelector(
+            context: context,
+            title: '翻译语言',
+            options: trackInfo.translationLanguages,
+            selectedKeys: selectedTranslationLanguages,
+            isAuto: isTranslationLanguageAuto,
+            onToggle: onToggleTranslationLanguage,
+            onResetAuto: onResetTranslationLanguages,
+          ),
+        if (trackInfo.hasMultiplePhoneticLanguages &&
+            enabledRoles.contains(LyricTextRole.phonetic))
+          _buildLanguageSelector(
+            context: context,
+            title: '注音语言',
+            options: trackInfo.phoneticLanguages,
+            selectedKeys: selectedPhoneticLanguages,
+            isAuto: isPhoneticLanguageAuto,
+            onToggle: onTogglePhoneticLanguage,
+            onResetAuto: onResetPhoneticLanguages,
+          ),
+      ],
+    );
+  }
+}
 
 class LyricsSettingsDrawer extends StatelessWidget {
-  const LyricsSettingsDrawer({super.key});
+  // 测试或独立预览场景可直接传入轨道区块，默认从 PlaylistContentNotifier 读取
+  final Widget? displayModeSectionOverride;
+
+  const LyricsSettingsDrawer({super.key, this.displayModeSectionOverride});
 
   static String _fontWeightLabel(int weight) {
     const Map<int, String> names = {
@@ -20,6 +266,36 @@ class LyricsSettingsDrawer extends StatelessWidget {
     };
     final String name = names[weight] ?? '自定义';
     return '$name $weight';
+  }
+
+  Widget _buildDisplayModeSection(BuildContext context) {
+    if (displayModeSectionOverride != null) {
+      return displayModeSectionOverride!;
+    }
+
+    final trackState = context
+        .select<PlaylistContentNotifier, _LyricDrawerTrackState>(
+          (n) => _LyricDrawerTrackState(
+            trackInfo: n.lyricTrackInfo,
+            isTranslationLanguageAuto: n.isTranslationLanguageAuto,
+            isPhoneticLanguageAuto: n.isPhoneticLanguageAuto,
+            selectedTranslationLanguages: n.effectiveTranslationLanguages,
+            selectedPhoneticLanguages: n.effectivePhoneticLanguages,
+          ),
+        );
+    final notifier = context.read<PlaylistContentNotifier>();
+
+    return LyricDisplayModeSection(
+      trackInfo: trackState.trackInfo,
+      isTranslationLanguageAuto: trackState.isTranslationLanguageAuto,
+      isPhoneticLanguageAuto: trackState.isPhoneticLanguageAuto,
+      selectedTranslationLanguages: trackState.selectedTranslationLanguages,
+      selectedPhoneticLanguages: trackState.selectedPhoneticLanguages,
+      onToggleTranslationLanguage: notifier.toggleTranslationLanguage,
+      onResetTranslationLanguages: notifier.resetTranslationLanguagesToAuto,
+      onTogglePhoneticLanguage: notifier.togglePhoneticLanguage,
+      onResetPhoneticLanguages: notifier.resetPhoneticLanguagesToAuto,
+    );
   }
 
   @override
@@ -78,24 +354,8 @@ class LyricsSettingsDrawer extends StatelessWidget {
                 ),
                 const Divider(),
 
-                // 同时间戳歌词行数设置
-                Text(
-                  '同时间戳歌词行数',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 10),
-                SegmentedButton<int>(
-                  segments: List.generate(5, (index) {
-                    final value = index + 1;
-                    return ButtonSegment(value: value, label: Text('$value'));
-                  }),
-                  selected: {settings.maxLinesPerLyric},
-                  onSelectionChanged: (newSelection) {
-                    final value = newSelection.first;
-                    context.read<SettingsProvider>().setMaxLinesPerLyric(value);
-                  },
-                  showSelectedIcon: false,
-                ),
+                // 歌词显示内容（结构化歌词） / 同时间戳歌词行数（普通 LRC）
+                _buildDisplayModeSection(context),
                 const Divider(),
 
                 // 歌词字体大小设置
