@@ -53,6 +53,7 @@ dependencies:
   mpv_audio_kit: ^0.6.4
   show_fps: ^1.1.0
   hotkey_manager: ^0.4.1
+  uni_platform: ^0.1.3
   silky_scroll: ^2.6.4
 
 

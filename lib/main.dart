@@ -38,6 +38,7 @@ import 'layout/app_shell.dart';
 import 'page/playlist/playlist_content_notifier.dart';
 import 'services/notification_service.dart';
 import 'services/update_check_service.dart';
+import 'services/global_hotkey_manager.dart';
 import 'page/setting/settings_provider.dart';
 import 'page/setting/setting_page.dart';
 import 'src/rust/frb_generated.dart';
@@ -270,6 +271,7 @@ class _MyAppState extends State<MyApp> {
         _addTrayMenuItem(menu, '退出', () async {
           await _windowState?.flushPendingWindowSize();
           _taskbarController.dispose();
+          await GlobalHotkeyManager().unregisterAll(releaseOwnership: true);
           SingleInstance.release();
           AppWindow.instance?.close();
           // exit 是为了确保即使有后台任务，进程也能立即结束

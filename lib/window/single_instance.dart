@@ -17,6 +17,8 @@ class SingleInstance {
 
   static ListenerId? _listenerId;
   static SecondInstanceHandler? _onSecondInstance;
+  static bool _lockHeldBySetting = false;
+  static bool _lockHeldByHotkeys = false;
   static ({List<String> arguments, String? workingDirectory})?
   _pendingActivation;
 
@@ -50,6 +52,7 @@ class SingleInstance {
     if (!acquired) {
       exit(0);
     }
+    _lockHeldBySetting = true;
     _ensureListenerAttached();
   }
 
@@ -85,6 +88,7 @@ class SingleInstance {
         _identifier,
         const [],
       );
+      _lockHeldBySetting = acquired;
       if (acquired && _onSecondInstance != null) {
         _ensureListenerAttached();
       }
@@ -98,6 +102,39 @@ class SingleInstance {
     if (!_isSupportedPlatform) return;
     _pendingActivation = null;
     _detachListener();
+    _lockHeldBySetting = false;
+    _releaseLockIfUnused();
+  }
+
+  // 全局快捷键只能有一个进程持有
+  static bool claimForHotkeys() {
+    if (!_isSupportedPlatform) return true;
+    if (_lockHeldByHotkeys) return true;
+    try {
+      final acquired = Application.instance.requestSingleInstanceLock(
+        _identifier,
+        const [],
+      );
+      if (acquired) {
+        _lockHeldByHotkeys = true;
+        if (_onSecondInstance != null) {
+          _ensureListenerAttached();
+        }
+      }
+      return acquired;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static void releaseForHotkeys() {
+    if (!_lockHeldByHotkeys) return;
+    _lockHeldByHotkeys = false;
+    _releaseLockIfUnused();
+  }
+
+  static void _releaseLockIfUnused() {
+    if (_lockHeldBySetting || _lockHeldByHotkeys) return;
     try {
       Application.instance.releaseSingleInstanceLock();
     } catch (_) {

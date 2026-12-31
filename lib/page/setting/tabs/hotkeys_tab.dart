@@ -50,7 +50,9 @@ class _HotkeysTabState extends State<HotkeysTab> {
               if (value) {
                 await GlobalHotkeyManager().registerAll(notifier, settings);
               } else {
-                await GlobalHotkeyManager().unregisterAll();
+                await GlobalHotkeyManager().unregisterAll(
+                  releaseOwnership: true,
+                );
               }
             },
           ),
@@ -226,14 +228,15 @@ class _HotkeysTabState extends State<HotkeysTab> {
                 onPressed: hotKey == null
                     ? null
                     : () async {
-                        await GlobalHotkeyManager().updateHotKey(
-                          type,
-                          hotKey,
-                          null,
-                          notifier,
-                          settings,
-                        );
                         await settings.setHotKey(type, null);
+                        if (settings.enableGlobalHotkeys) {
+                          await GlobalHotkeyManager().registerAll(
+                            notifier,
+                            settings,
+                          );
+                        } else {
+                          await GlobalHotkeyManager().unregisterAll();
+                        }
                       },
               ),
             ],
