@@ -1,11 +1,17 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.8"
+  #define MyAppVersion "0.10.0"
 #endif
+#define MyAppNumericVersion Copy(MyAppVersion, 1, Pos("-", MyAppVersion + "-") - 1)
 
 [Setup]
 AppName=MyuneMusic
 AppVersion={#MyAppVersion}
 AppPublisher=Myune
+VersionInfoVersion={#MyAppNumericVersion}
+VersionInfoTextVersion={#MyAppVersion}
+VersionInfoProductName=myune_music
+VersionInfoProductVersion={#MyAppNumericVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 DefaultDirName={autopf}\MyuneMusic
 DefaultGroupName=MyuneMusic
 OutputBaseFilename=MyuneMusic_v{#MyAppVersion}_setup_windows-x64

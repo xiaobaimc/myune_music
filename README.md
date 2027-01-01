@@ -2,6 +2,8 @@
 
 <div align="center">
 
+**简体中文** | [English](README_EN.md)
+
 ### 基于 Flutter 构建的跨平台本地音乐播放器
 
 <!-- 技术与协议胶囊徽章 -->
@@ -46,6 +48,23 @@
 * 🎵 读取使用和写入 **ReplayGain** 标签
 * 🔍 支持模糊搜索拼音搜索与首拼搜索
 * 🎤 支持实时音频分析 (该页面默认被隐藏，可在 设置 → 个性化 → 页面可见性设置 手动开启)
+
+## 📥 安装与卸载
+
+请前往 [GitHub Releases](https://github.com/xiaobaimc/myune_music/releases) 下载对应平台的最新版本
+
+### Windows
+* **安装版（`MyuneMusic_v*_setup_windows-x64.exe`）**
+  * **安装**：运行安装程序并按向导提示完成安装
+  * **卸载**：前往 **Windows 设置 → 应用 → 已安装的应用**，找到 **MyuneMusic** 点击卸载；或从开始菜单目录中运行 **卸载 MyuneMusic**
+* **便携版（`MyuneMusic_v*_windows-x64.zip`）**
+  * **安装**：解压压缩包后运行 `myune_music.exe`
+  * **卸载**：直接删除解压目录即可（配置文件位于 `%APPDATA%\com.example\myune_music`，歌单与本地数据位于“文档”目录）
+
+### Linux
+* **`.deb`（Ubuntu / Debian）**：安装 `sudo apt install ./MyuneMusic_v*_linux-x64.deb`，卸载 `sudo apt remove myune-music`
+* **`.rpm`（Fedora / RHEL）**：安装 `sudo dnf install ./MyuneMusic_v*_linux-x64.rpm`，卸载 `sudo dnf remove myune-music`
+* **`.tar.xz`**：解压后运行即可，删除解压目录即完成卸载
 
 ## 🌐 社区衍生版本
 
@@ -253,6 +272,12 @@ flutter build windows --release # 或对应平台名
 
 更多依赖请查看 [pubspec.yaml](pubspec.yaml)
 
+## Code signing policy
+
+本项目正在申请 SignPath Foundation 面向开源项目的免费 Windows 代码签名服务（当前状态：**审核中 / Pending approval**）。
+
+* 完整代码签名策略、团队角色与构建校验说明：[Code signing policy](CODE_SIGNING.md)
+* 隐私政策与网络请求透明披露：[隐私政策（Privacy Policy）](PRIVACY.md)
 
 ## 📄 许可证
 
